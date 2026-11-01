@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">GADynamicIsland</string>
+    <string name="island_accessibility_service_description">Durum çubuğu ve kamera deliği üzerinde 120Hz Dynamic Island katmanını görüntülemek için kullanılır.</string>
+</resources>

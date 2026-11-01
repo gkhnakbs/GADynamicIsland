@@ -1,0 +1,440 @@
+package com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator
+
+import android.app.PendingIntent
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class IslandPriority(val weight: Int) {
+    CRITICAL_CALL(100),
+    TRANSIENT_ALERT(90),
+    NAVIGATION(75),
+    TIMER_CHRONO(65),
+    LIVE_DELIVERY(50),
+    MEDIA_PLAYBACK(35),
+    NOTCH_SHELF(15)
+}
+
+enum class WindowBoundsProfile {
+    ZERO_HIDDEN,
+    COMPACT_PILL,
+    SPLIT_METABALL,
+    EXPANDED_CARD
+}
+
+@Immutable
+sealed interface IslandPayload {
+    val id: String
+    val priority: IslandPriority
+    val accentColor: Color
+    val autoExpandOnArrival: Boolean
+
+    @Immutable
+    data class IncomingCall(
+        override val id: String,
+        val callerName: String,
+        val appName: String,
+        val avatar: ImageBitmap? = null,
+        val acceptIntent: PendingIntent? = null,
+        val declineIntent: PendingIntent? = null,
+        override val priority: IslandPriority = IslandPriority.CRITICAL_CALL,
+        override val accentColor: Color = Color(0xFF30D158),
+        override val autoExpandOnArrival: Boolean = true
+    ) : IslandPayload
+
+    @Immutable
+    data class TransientSystemAlert(
+        override val id: String,
+        val title: String,
+        val subtitle: String,
+        val badgeText: String,
+        val icon: ImageBitmap? = null,
+        val durationMillis: Long = 3500L,
+        override val priority: IslandPriority = IslandPriority.TRANSIENT_ALERT,
+        override val accentColor: Color = Color(0xFF0A84FF),
+        override val autoExpandOnArrival: Boolean = false
+    ) : IslandPayload
+
+    @Immutable
+    data class Navigation(
+        override val id: String,
+        val maneuverDistance: String,
+        val instruction: String,
+        val etaText: String? = null,
+        val turnIcon: ImageBitmap? = null,
+        val contentIntent: PendingIntent? = null,
+        override val priority: IslandPriority = IslandPriority.NAVIGATION,
+        override val accentColor: Color = Color(0xFF32D74B),
+        override val autoExpandOnArrival: Boolean = false
+    ) : IslandPayload
+
+    @Immutable
+    data class Timer(
+        override val id: String,
+        val label: String,
+        val targetEpochMillis: Long,
+        val isCountDown: Boolean = true,
+        val isPaused: Boolean = false,
+        override val priority: IslandPriority = IslandPriority.TIMER_CHRONO,
+        override val accentColor: Color = Color(0xFFFF9F0A),
+        override val autoExpandOnArrival: Boolean = false
+    ) : IslandPayload
+
+    @Immutable
+    data class Delivery(
+        override val id: String,
+        val title: String,
+        val statusText: String,
+        val shortEtaText: String,
+        val progressFraction: Float,
+        val appIcon: ImageBitmap? = null,
+        val trackerIcon: ImageBitmap? = null,
+        override val priority: IslandPriority = IslandPriority.LIVE_DELIVERY,
+        override val accentColor: Color = Color(0xFF5E5CE6),
+        override val autoExpandOnArrival: Boolean = false
+    ) : IslandPayload
+
+    @Immutable
+    data class Media(
+        override val id: String,
+        val trackTitle: String,
+        val artistName: String,
+        val albumArt: ImageBitmap? = null,
+        val isPlaying: Boolean = true,
+        val progressFraction: Float = 0f,
+        val packageName: String = "",
+        val timelineAnchorRealtimeMs: Long = 0L,
+        val anchorPositionMs: Long = 0L,
+        val durationMs: Long = 0L,
+        val playbackSpeed: Float = 1f,
+        override val priority: IslandPriority = IslandPriority.MEDIA_PLAYBACK,
+        override val accentColor: Color = Color(0xFFFF2D55),
+        override val autoExpandOnArrival: Boolean = false
+    ) : IslandPayload
+
+    @Immutable
+    data class NotchShelf(
+        override val id: String,
+        val itemsCount: Int,
+        val latestLabel: String,
+        val latestThumbnail: ImageBitmap? = null,
+        val isDragOverActive: Boolean = false,
+        override val priority: IslandPriority = IslandPriority.NOTCH_SHELF,
+        override val accentColor: Color = Color(0xFF64D2FF),
+        override val autoExpandOnArrival: Boolean = false
+    ) : IslandPayload
+}
+
+@Immutable
+sealed interface IslandUiState {
+    val windowProfile: WindowBoundsProfile
+
+    @Immutable
+    data object Hidden : IslandUiState {
+        override val windowProfile = WindowBoundsProfile.ZERO_HIDDEN
+    }
+
+    @Immutable
+    data class Compact(
+        val payload: IslandPayload,
+        val isTransient: Boolean = false,
+        override val windowProfile: WindowBoundsProfile = WindowBoundsProfile.COMPACT_PILL
+    ) : IslandUiState
+
+    @Immutable
+    data class Split(
+        val primary: IslandPayload,
+        val secondary: IslandPayload,
+        override val windowProfile: WindowBoundsProfile = WindowBoundsProfile.SPLIT_METABALL
+    ) : IslandUiState
+
+    @Immutable
+    data class Expanded(
+        val payload: IslandPayload,
+        val requiresKeyboardFocus: Boolean = false,
+        override val windowProfile: WindowBoundsProfile = WindowBoundsProfile.EXPANDED_CARD
+    ) : IslandUiState
+}
+
+/**
+ * Tüm sistem olaylarını öncelik sırasına (IslandPriority) göre birleştiren,
+ * aynı anda iki görev varsa Split (Bölünmüş Ada) durumunu üreten ve kapanma animasyonu
+ * sırasında pencere sınırlarını 350ms koruyan merkezi durum makinesi.
+ */
+class IslandEventOrchestrator(
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+) {
+    private val callFlow = MutableStateFlow<IslandPayload.IncomingCall?>(null)
+    private val transientFlow = MutableStateFlow<IslandPayload.TransientSystemAlert?>(null)
+    private val navigationFlow = MutableStateFlow<IslandPayload.Navigation?>(null)
+    private val timerFlow = MutableStateFlow<IslandPayload.Timer?>(null)
+    private val deliveryFlow = MutableStateFlow<IslandPayload.Delivery?>(null)
+    private val mediaFlow = MutableStateFlow<IslandPayload.Media?>(null)
+    private val shelfFlow = MutableStateFlow<IslandPayload.NotchShelf?>(null)
+
+    @Immutable
+    private data class ControlState(
+        val expandedId: String? = null,
+        val requiresKeyboardFocus: Boolean = false,
+        val isSplitSwapped: Boolean = false,
+        val dismissedIds: Set<String> = emptySet(),
+        val holdExpandedBoundsForCollapseAnim: Boolean = false,
+        val forceHiddenBySystem: Boolean = false // Yatay ekran (Landscape) veya tam ekran oyun modu
+    )
+
+    private val controlState = MutableStateFlow(ControlState())
+    private var transientJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var shrinkBoundsDelayJob: Job? = null
+
+    val uiState: StateFlow<IslandUiState> = combine(
+        callFlow,
+        transientFlow,
+        navigationFlow,
+        timerFlow,
+        deliveryFlow,
+        mediaFlow,
+        shelfFlow,
+        controlState
+    ) { values ->
+        val call = values[0] as IslandPayload.IncomingCall?
+        val transient = values[1] as IslandPayload.TransientSystemAlert?
+        val nav = values[2] as IslandPayload.Navigation?
+        val timer = values[3] as IslandPayload.Timer?
+        val delivery = values[4] as IslandPayload.Delivery?
+        val media = values[5] as IslandPayload.Media?
+        val shelf = values[6] as IslandPayload.NotchShelf?
+        val ctrl = values[7] as ControlState
+
+        if (ctrl.forceHiddenBySystem) return@combine IslandUiState.Hidden
+
+        // 1. Kritik Arama Kontrolü
+        if (call != null && call.id !in ctrl.dismissedIds) {
+            val minimized = ctrl.expandedId == "MIN_${call.id}"
+            return@combine if (!minimized && (call.autoExpandOnArrival || ctrl.expandedId == call.id)) {
+                IslandUiState.Expanded(call, requiresKeyboardFocus = ctrl.requiresKeyboardFocus)
+            } else {
+                val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
+                    WindowBoundsProfile.EXPANDED_CARD
+                } else {
+                    WindowBoundsProfile.COMPACT_PILL
+                }
+                IslandUiState.Compact(call, windowProfile = bounds)
+            }
+        }
+
+        // 2. Geçici Sistem Uyarısı (3.5 sn Preemption)
+        if (transient != null && transient.id !in ctrl.dismissedIds) {
+            return@combine if (ctrl.expandedId == transient.id) {
+                IslandUiState.Expanded(transient, requiresKeyboardFocus = ctrl.requiresKeyboardFocus)
+            } else {
+                val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
+                    WindowBoundsProfile.EXPANDED_CARD
+                } else {
+                    WindowBoundsProfile.COMPACT_PILL
+                }
+                IslandUiState.Compact(transient, isTransient = true, windowProfile = bounds)
+            }
+        }
+
+        // 3. Global Sürükle-Bırak (Notch Shelf Drag IN algılandığında otomatik genişleme)
+        if (shelf != null && shelf.isDragOverActive) {
+            return@combine IslandUiState.Expanded(shelf, requiresKeyboardFocus = false)
+        }
+
+        // 4. Aktif Görevlerin Öncelik Sıralaması
+        val activeList = listOfNotNull(nav, timer, delivery, media, shelf)
+            .filter { it.id !in ctrl.dismissedIds }
+            .sortedByDescending { it.priority.weight }
+
+        if (activeList.isEmpty()) return@combine IslandUiState.Hidden
+
+        // 5. Kullanıcı Tarafından Genişletilmiş (Expanded) Görev Varsa
+        if (ctrl.expandedId != null) {
+            activeList.find { it.id == ctrl.expandedId }?.let { target ->
+                return@combine IslandUiState.Expanded(
+                    payload = target,
+                    requiresKeyboardFocus = ctrl.requiresKeyboardFocus
+                )
+            }
+        }
+
+        // 6. İki veya Daha Fazla Görev Varsa -> SPLIT METABALL
+        if (activeList.size >= 2) {
+            val (primary, secondary) = if (ctrl.isSplitSwapped) {
+                activeList[1] to activeList[0]
+            } else {
+                activeList[0] to activeList[1]
+            }
+            val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
+                WindowBoundsProfile.EXPANDED_CARD
+            } else {
+                WindowBoundsProfile.SPLIT_METABALL
+            }
+            return@combine IslandUiState.Split(primary, secondary, bounds)
+        }
+
+        // 7. Tek Aktif Görev -> COMPACT PILL
+        val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
+            WindowBoundsProfile.EXPANDED_CARD
+        } else {
+            WindowBoundsProfile.COMPACT_PILL
+        }
+        IslandUiState.Compact(activeList.first(), windowProfile = bounds)
+    }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, IslandUiState.Hidden)
+
+    fun updateCall(call: IslandPayload.IncomingCall?) {
+        callFlow.value = call
+    }
+
+    fun updateNavigation(nav: IslandPayload.Navigation?) {
+        navigationFlow.value = nav
+    }
+
+    fun updateTimer(timer: IslandPayload.Timer?) {
+        timerFlow.value = timer
+    }
+
+    fun updateDelivery(delivery: IslandPayload.Delivery?) {
+        deliveryFlow.value = delivery
+    }
+
+    fun updateMedia(media: IslandPayload.Media?) {
+        mediaFlow.value = media
+    }
+
+    fun updateShelf(shelf: IslandPayload.NotchShelf?) {
+        shelfFlow.value = shelf
+    }
+
+    fun postTransientAlert(alert: IslandPayload.TransientSystemAlert) {
+        transientJob?.cancel()
+        transientFlow.value = alert
+        transientJob = scope.launch {
+            delay(alert.durationMillis)
+            transientFlow.compareAndSet(alert, null)
+        }
+    }
+
+    fun expandPayload(id: String, requiresKeyboardFocus: Boolean = false) {
+        shrinkBoundsDelayJob?.cancel()
+        controlState.update {
+            it.copy(
+                expandedId = id,
+                requiresKeyboardFocus = requiresKeyboardFocus,
+                holdExpandedBoundsForCollapseAnim = false
+            )
+        }
+        restartWatchdog()
+    }
+
+    /**
+     * Yalnızca ada şu anda Expanded durumdaysa küçültme işlemini ve 350ms
+     * hibrit bounding-box koruma gecikmesini tetikler.
+     */
+    fun collapseToCompact() {
+        val currentUi = uiState.value
+        if (currentUi !is IslandUiState.Expanded) return
+
+        watchdogJob?.cancel()
+        val activeCall = callFlow.value
+        controlState.update {
+            it.copy(
+                expandedId = if (activeCall != null && currentUi.payload.id == activeCall.id) {
+                    "MIN_${activeCall.id}"
+                } else {
+                    null
+                },
+                requiresKeyboardFocus = false,
+                holdExpandedBoundsForCollapseAnim = true
+            )
+        }
+        shrinkBoundsDelayJob?.cancel()
+        shrinkBoundsDelayJob = scope.launch {
+            delay(COLLAPSE_WINDOW_HOLD_DELAY_MS) // Spring kapanma animasyonu tamamlanana kadar pencereyi daraltma
+            controlState.update { it.copy(holdExpandedBoundsForCollapseAnim = false) }
+        }
+    }
+
+    /**
+     * Kullanıcı genişlemiş adaya dokunurken (ACTION_DOWN) 6sn otomatik küçülme sayacını askıya alır,
+     * parmağını çektiğinde (ACTION_UP / ACTION_CANCEL) sayacı yeniden başlatır.
+     */
+    fun onUserTouchInteraction(isTouching: Boolean) {
+        val currentUi = uiState.value
+        if (currentUi !is IslandUiState.Expanded) return
+        if (isTouching) {
+            watchdogJob?.cancel()
+        } else if (currentUi.payload !is IslandPayload.IncomingCall) {
+            restartWatchdog()
+        }
+    }
+
+    fun swapSplitOrder() {
+        controlState.update { it.copy(isSplitSwapped = !it.isSplitSwapped) }
+    }
+
+    fun setSystemForceHidden(hidden: Boolean) {
+        controlState.update { it.copy(forceHiddenBySystem = hidden) }
+    }
+
+    fun dismissPayload(id: String) {
+        watchdogJob?.cancel()
+        controlState.update {
+            it.copy(
+                dismissedIds = it.dismissedIds + id,
+                expandedId = if (it.expandedId == id || it.expandedId == "MIN_$id") null else it.expandedId,
+                requiresKeyboardFocus = false
+            )
+        }
+    }
+
+    fun clearAll() {
+        transientJob?.cancel()
+        watchdogJob?.cancel()
+        shrinkBoundsDelayJob?.cancel()
+        callFlow.value = null
+        transientFlow.value = null
+        navigationFlow.value = null
+        timerFlow.value = null
+        deliveryFlow.value = null
+        mediaFlow.value = null
+        shelfFlow.value = null
+        controlState.value = ControlState(forceHiddenBySystem = controlState.value.forceHiddenBySystem)
+    }
+
+    private fun restartWatchdog(timeoutMs: Long = EXPANDED_WATCHDOG_TIMEOUT_MS) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            delay(timeoutMs)
+            collapseToCompact()
+        }
+    }
+
+    companion object {
+        const val COLLAPSE_WINDOW_HOLD_DELAY_MS = 350L
+        const val EXPANDED_WATCHDOG_TIMEOUT_MS = 6000L
+
+        /**
+         * Servis ve UI bileşenleri arasında paylaşılan varsayılan orkestratör örneği.
+         */
+        val Default: IslandEventOrchestrator by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            IslandEventOrchestrator()
+        }
+    }
+}
