@@ -1,6 +1,7 @@
 package com.gkhnakbs.gadynamicisland.core.ui.island.service
 
 import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,24 +14,25 @@ import android.view.accessibility.AccessibilityEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.AbstractComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandWindowController
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.OverlayLifecycleOwner
+import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.HardwareTelemetryManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
+import com.gkhnakbs.gadynamicisland.core.ui.island.shelf.ShelfStorageManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.DynamicIslandHost
+import com.gkhnakbs.gadynamicisland.ui.theme.GADynamicIslandTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -47,8 +49,12 @@ class IslandAccessibilityService : AccessibilityService() {
     private lateinit var lifecycleOwner: OverlayLifecycleOwner
     private lateinit var windowController: IslandWindowController
     private lateinit var composeView: IslandOverlayComposeView
+    private lateinit var shelfStorageManager: ShelfStorageManager
+    private lateinit var hardwareTelemetryManager: HardwareTelemetryManager
+    private var lastSelectionPulseRealtimeMs: Long = 0L
 
-    val orchestrator: IslandEventOrchestrator = IslandEventOrchestrator.Default
+    // Orkestratör referansı doğrudan IslandServiceBridge singleton üzerinden alınır
+    val orchestrator: IslandEventOrchestrator = IslandServiceBridge.orchestrator
 
     private val screenPowerReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -76,6 +82,18 @@ class IslandAccessibilityService : AccessibilityService() {
             setScreenInteractive(powerManager?.isInteractive != false)
         }
         windowController = IslandWindowController(this, wm)
+        shelfStorageManager = ShelfStorageManager(
+            context = applicationContext,
+            orchestrator = orchestrator
+        )
+        hardwareTelemetryManager = HardwareTelemetryManager(
+            context = applicationContext,
+            orchestrator = orchestrator
+        ).apply {
+            start()
+        }
+        IslandServiceBridge.bindShelfControlActions(shelfStorageManager)
+        IslandServiceBridge.bindTorchControlActions(hardwareTelemetryManager.torchController)
 
         // İlk açılışta yatay ekran kontrolü
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -94,28 +112,24 @@ class IslandAccessibilityService : AccessibilityService() {
         ).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             lifecycleOwner.attachToView(this)
+            setOnDragListener(shelfStorageManager.createGlobalDragTargetListener())
             setContent {
-                val cutoutGeometry by windowController.cutoutGeometryFlow.collectAsStateWithLifecycle()
-                DynamicIslandHost(
-                    orchestrator = orchestrator,
-                    cutoutDeadZoneWidth = cutoutGeometry.widthDp.dp
-                )
+                GADynamicIslandTheme {
+                    val cutoutGeometry by windowController.cutoutGeometryFlow.collectAsStateWithLifecycle()
+                    DynamicIslandHost(
+                        orchestrator = orchestrator,
+                        cutoutDeadZoneWidth = cutoutGeometry.widthDp.dp
+                    )
+                }
             }
         }
 
         windowController.attachView(composeView)
-        // Aktif kalibrasyon ofsetlerini uygula
-        windowController.updateUserCalibrationDp(
-            composeView = composeView,
-            offsetXDp = _calibrationOffsetXDp.value,
-            offsetYDp = _calibrationOffsetYDp.value
-        )
-
         observeWindowProfileChanges()
+        observeCalibrationOffsets()
         registerScreenPowerReceiver()
 
-        activeInstance = this
-        _isServiceRunning.value = true
+        IslandServiceBridge.setServiceConnected(true)
     }
 
     private fun observeWindowProfileChanges() {
@@ -133,6 +147,27 @@ class IslandAccessibilityService : AccessibilityService() {
                         lifecycleOwner = lifecycleOwner,
                         profile = profile,
                         requiresKeyboardFocus = needsKeyboard
+                    )
+                }
+        }
+    }
+
+    /**
+     * IslandServiceBridge üzerindeki offsetXFlow ve offsetYFlow akışlarını dinleyerek
+     * windowController.userOffsetXInPx ve userOffsetYInPx değerlerini anlık günceller.
+     */
+    private fun observeCalibrationOffsets() {
+        serviceScope.launch {
+            combine(
+                IslandServiceBridge.offsetXFlow,
+                IslandServiceBridge.offsetYFlow
+            ) { xPx, yPx -> xPx to yPx }
+                .distinctUntilChanged()
+                .collect { (xPx, yPx) ->
+                    windowController.updateUserOffsetsInPx(
+                        composeView = composeView,
+                        offsetXPx = xPx,
+                        offsetYPx = yPx
                     )
                 }
         }
@@ -161,23 +196,31 @@ class IslandAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun applyCalibrationInternal(offsetXDp: Float, offsetYDp: Float) {
-        if (::windowController.isInitialized && ::composeView.isInitialized) {
-            windowController.updateUserCalibrationDp(composeView, offsetXDp, offsetYDp)
-        }
-    }
-
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // İsteğe bağlı: TYPE_VIEW_TEXT_SELECTION_CHANGED ile Notch Shelf pano tetiklemesi burada dinlenir
+        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+            if (!::shelfStorageManager.isInitialized || !::windowController.isInitialized || !::composeView.isInitialized) {
+                return
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            // Çok sık metin seçimi olaylarını 1200ms debounce ile sınırla
+            if (now - lastSelectionPulseRealtimeMs >= 1200L) {
+                lastSelectionPulseRealtimeMs = now
+                shelfStorageManager.captureClipboardWithFocusPulse(windowController, composeView)
+            }
+        }
     }
 
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
-        activeInstance = null
-        _isServiceRunning.value = false
+        IslandServiceBridge.setServiceConnected(false)
+        IslandServiceBridge.bindShelfControlActions(null)
+        IslandServiceBridge.bindTorchControlActions(null)
         super.onDestroy()
         runCatching { unregisterReceiver(screenPowerReceiver) }
+        if (::hardwareTelemetryManager.isInitialized) {
+            hardwareTelemetryManager.destroy()
+        }
         if (::composeView.isInitialized && ::windowController.isInitialized) {
             windowController.detachView(composeView)
         }
@@ -186,29 +229,6 @@ class IslandAccessibilityService : AccessibilityService() {
         }
         serviceScope.cancel()
     }
-
-    companion object {
-        @Volatile
-        private var activeInstance: IslandAccessibilityService? = null
-
-        private val _isServiceRunning = MutableStateFlow(false)
-        val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
-
-        private val _calibrationOffsetXDp = MutableStateFlow(0f)
-        val calibrationOffsetXDp: StateFlow<Float> = _calibrationOffsetXDp.asStateFlow()
-
-        private val _calibrationOffsetYDp = MutableStateFlow(0f)
-        val calibrationOffsetYDp: StateFlow<Float> = _calibrationOffsetYDp.asStateFlow()
-
-        /**
-         * OEM kamera deliği sapmaları için 0.5dp adımlı kullanıcı kalibrasyonunu günceller.
-         */
-        fun updateCalibrationOffsets(offsetXDp: Float, offsetYDp: Float) {
-            _calibrationOffsetXDp.value = offsetXDp
-            _calibrationOffsetYDp.value = offsetYDp
-            activeInstance?.applyCalibrationInternal(offsetXDp, offsetYDp)
-        }
-    }
 }
 
 /**
@@ -216,6 +236,7 @@ class IslandAccessibilityService : AccessibilityService() {
  * doğrudan AbstractComposeView üzerinden dokunma olaylarını (ACTION_OUTSIDE ve Watchdog
  * askıya alma) yakalayan sıfır-ek-maliyetli kök görünüm.
  */
+@SuppressLint("ViewConstructor")
 private class IslandOverlayComposeView(
     context: Context,
     private val onOutsideTouch: () -> Unit,

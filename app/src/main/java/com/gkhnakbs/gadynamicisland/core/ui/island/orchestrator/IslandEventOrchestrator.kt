@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,7 +52,7 @@ sealed interface IslandPayload {
         val acceptIntent: PendingIntent? = null,
         val declineIntent: PendingIntent? = null,
         override val priority: IslandPriority = IslandPriority.CRITICAL_CALL,
-        override val accentColor: Color = Color(0xFF30D158),
+        override val accentColor: Color = ObsidianColors.AccentEmerald,
         override val autoExpandOnArrival: Boolean = true
     ) : IslandPayload
 
@@ -64,7 +65,7 @@ sealed interface IslandPayload {
         val icon: ImageBitmap? = null,
         val durationMillis: Long = 3500L,
         override val priority: IslandPriority = IslandPriority.TRANSIENT_ALERT,
-        override val accentColor: Color = Color(0xFF0A84FF),
+        override val accentColor: Color = ObsidianColors.AccentEmerald,
         override val autoExpandOnArrival: Boolean = false
     ) : IslandPayload
 
@@ -77,7 +78,7 @@ sealed interface IslandPayload {
         val turnIcon: ImageBitmap? = null,
         val contentIntent: PendingIntent? = null,
         override val priority: IslandPriority = IslandPriority.NAVIGATION,
-        override val accentColor: Color = Color(0xFF32D74B),
+        override val accentColor: Color = ObsidianColors.AccentCyan,
         override val autoExpandOnArrival: Boolean = false
     ) : IslandPayload
 
@@ -89,7 +90,7 @@ sealed interface IslandPayload {
         val isCountDown: Boolean = true,
         val isPaused: Boolean = false,
         override val priority: IslandPriority = IslandPriority.TIMER_CHRONO,
-        override val accentColor: Color = Color(0xFFFF9F0A),
+        override val accentColor: Color = ObsidianColors.AccentAmber,
         override val autoExpandOnArrival: Boolean = false
     ) : IslandPayload
 
@@ -103,7 +104,7 @@ sealed interface IslandPayload {
         val appIcon: ImageBitmap? = null,
         val trackerIcon: ImageBitmap? = null,
         override val priority: IslandPriority = IslandPriority.LIVE_DELIVERY,
-        override val accentColor: Color = Color(0xFF5E5CE6),
+        override val accentColor: Color = ObsidianColors.AccentCyan,
         override val autoExpandOnArrival: Boolean = false
     ) : IslandPayload
 
@@ -121,7 +122,7 @@ sealed interface IslandPayload {
         val durationMs: Long = 0L,
         val playbackSpeed: Float = 1f,
         override val priority: IslandPriority = IslandPriority.MEDIA_PLAYBACK,
-        override val accentColor: Color = Color(0xFFFF2D55),
+        override val accentColor: Color = ObsidianColors.AccentCyan,
         override val autoExpandOnArrival: Boolean = false
     ) : IslandPayload
 
@@ -133,7 +134,7 @@ sealed interface IslandPayload {
         val latestThumbnail: ImageBitmap? = null,
         val isDragOverActive: Boolean = false,
         override val priority: IslandPriority = IslandPriority.NOTCH_SHELF,
-        override val accentColor: Color = Color(0xFF64D2FF),
+        override val accentColor: Color = ObsidianColors.AccentCyan,
         override val autoExpandOnArrival: Boolean = false
     ) : IslandPayload
 }

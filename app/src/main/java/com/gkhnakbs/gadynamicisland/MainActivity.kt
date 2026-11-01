@@ -10,8 +10,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,18 +29,27 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.offset
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
+import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
+import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.HardwareTelemetryManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
-import com.gkhnakbs.gadynamicisland.core.ui.island.service.IslandAccessibilityService
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.DynamicIslandHost
 import com.gkhnakbs.gadynamicisland.ui.theme.GADynamicIslandTheme
 import kotlin.math.roundToInt
@@ -55,10 +62,9 @@ class MainActivity : ComponentActivity() {
             GADynamicIslandTheme {
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
-                    containerColor = Color(0xFF0E0E11)
+                    containerColor = Color(0xFF0A0A0D)
                 ) { innerPadding ->
-                    IslandControlDashboard(
-                        orchestrator = IslandEventOrchestrator.Default,
+                    IslandControlPanelScreen(
                         modifier = Modifier.padding(innerPadding)
                     )
                 }
@@ -67,17 +73,40 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun IslandControlDashboard(
-    orchestrator: IslandEventOrchestrator,
+fun IslandControlPanelScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val isServiceRunning by IslandAccessibilityService.isServiceRunning.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val orchestrator = IslandServiceBridge.orchestrator
+
+    val isServiceConnected by IslandServiceBridge.isServiceConnected.collectAsStateWithLifecycle()
+    val isNotificationConnected by IslandServiceBridge.isNotificationListenerConnected.collectAsStateWithLifecycle()
     val uiState by orchestrator.uiState.collectAsStateWithLifecycle()
-    val offsetXDp by IslandAccessibilityService.calibrationOffsetXDp.collectAsStateWithLifecycle()
-    val offsetYDp by IslandAccessibilityService.calibrationOffsetYDp.collectAsStateWithLifecycle()
+    val offsetXPx by IslandServiceBridge.offsetXFlow.collectAsStateWithLifecycle()
+    val offsetYPx by IslandServiceBridge.offsetYFlow.collectAsStateWithLifecycle()
+
+    var isServiceEnabledInSettings by remember {
+        mutableStateOf(IslandServiceBridge.isAccessibilityServiceEnabled(context))
+    }
+    var isNotificationEnabledInSettings by remember {
+        mutableStateOf(IslandServiceBridge.isNotificationListenerEnabled(context))
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isServiceEnabledInSettings = IslandServiceBridge.isAccessibilityServiceEnabled(context)
+                isNotificationEnabledInSettings = IslandServiceBridge.isNotificationListenerEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isServiceActive = isServiceConnected || isServiceEnabledInSettings
+    val isNotificationActive = isNotificationConnected || isNotificationEnabledInSettings
 
     Column(
         modifier = modifier
@@ -86,11 +115,11 @@ fun IslandControlDashboard(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Servis aktif değilse uygulama içi önizleme katmanı
-        if (!isServiceRunning) {
+        // Servis henüz aktif değilse uygulama içi canlı simülasyon önizlemesi
+        if (!isServiceConnected) {
             Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF18181C)),
-                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF151519)),
+                shape = RoundedCornerShape(22.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -100,28 +129,35 @@ fun IslandControlDashboard(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = "Canlı Önizleme Alanı (Servis Kapalıyken)",
+                        text = "Canlı Simülasyon Önizlemesi (Uygulama İçi)",
                         color = Color(0xFF8E8E93),
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(190.dp)
-                            .background(Color(0xFF121216), RoundedCornerShape(18.dp))
+                            .height(196.dp)
+                            .background(Color(0xFF0E0E12), RoundedCornerShape(18.dp))
+                            .padding(horizontal = 12.dp)
                             .padding(top = 8.dp),
                         contentAlignment = Alignment.TopCenter
                     ) {
-                        DynamicIslandHost(orchestrator = orchestrator)
+                        DynamicIslandHost(
+                            orchestrator = orchestrator,
+                            modifier = Modifier.offset { IntOffset(offsetXPx, offsetYPx) }
+                        )
                     }
                 }
             }
         }
 
-        // 1. Erişilebilirlik Servisi Durum Kartı
+        // =========================================================================
+        // a) ERİŞİLEBİLİRLİK SERVİSİ (IslandAccessibilityService) DURUM KARTI
+        // =========================================================================
         Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF18181C)),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF16161B)),
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -135,21 +171,21 @@ fun IslandControlDashboard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Erişilebilirlik Katmanı",
+                        text = "Erişilebilirlik Servisi",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp
                     )
                     Text(
-                        text = if (isServiceRunning) "AKTİF (120Hz)" else "PASİF",
-                        color = if (isServiceRunning) Color(0xFF30D158) else Color(0xFFFF453A),
+                        text = if (isServiceActive) "AKTİF (120Hz)" else "PASİF — İZİN GEREKLİ",
+                        color = if (isServiceActive) Color(0xFF30D158) else Color(0xFFFF453A),
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
+                        fontSize = 12.sp
                     )
                 }
 
                 Text(
-                    text = "Durum: ${uiState::class.simpleName} • Profil: ${uiState.windowProfile.name}",
+                    text = "Aktif Durum: ${uiState::class.simpleName} • Pencere Profili: ${uiState.windowProfile.name}",
                     color = Color(0xFFAEAEB2),
                     fontSize = 13.sp
                 )
@@ -163,160 +199,71 @@ fun IslandControlDashboard(
                         )
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isServiceRunning) Color(0xFF2C2C2E) else Color(0xFF0A84FF)
+                        containerColor = if (isServiceActive) Color(0xFF2C2C30) else Color(0xFF0A84FF)
                     ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = if (isServiceRunning) "Erişilebilirlik Ayarlarını Aç" else "Servisi Etkinleştir",
-                        color = Color.White
+                        text = if (isServiceActive) {
+                            "Erişilebilirlik Ayarlarını Yönet"
+                        } else {
+                            "Erişilebilirlik Servisini Etkinleştir"
+                        },
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Bildirim & Medya Dinleyicisi",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = if (isNotificationActive) "AKTİF" else "İZİN GEREKLİ",
+                        color = if (isNotificationActive) Color(0xFF30D158) else Color(0xFFFF9F0A),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        context.startActivity(
+                            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isNotificationActive) Color(0xFF2C2C30) else Color(0xFF5E5CE6)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isNotificationActive) {
+                            "Bildirim Erişimi Ayarlarını Yönet"
+                        } else {
+                            "Bildirim & Medya Erişimini Etkinleştir"
+                        },
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
         }
 
-        // 2. Orkestratör Durum Simülatörü
+        // =========================================================================
+        // b) KAMERA DELİĞİ KALİBRASYON KAYDIRICILARI (X: -50..+50px, Y: -30..+50px)
+        // =========================================================================
         Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF18181C)),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "Orkestratör Test Tetikleyicileri",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    FilledTonalButton(
-                        onClick = {
-                            orchestrator.updateMedia(
-                                IslandPayload.Media(
-                                    id = "media_1",
-                                    trackTitle = "Starboy",
-                                    artistName = "The Weeknd • Daft Punk",
-                                    isPlaying = true,
-                                    packageName = "Spotify"
-                                )
-                            )
-                        }
-                    ) {
-                        Text("Medya (35)")
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
-                            orchestrator.updateDelivery(
-                                IslandPayload.Delivery(
-                                    id = "delivery_1",
-                                    title = "GetirYemek • Yolda",
-                                    statusText = "Kurye adresinize yaklaşıyor",
-                                    shortEtaText = "6 dk",
-                                    progressFraction = 0.75f
-                                )
-                            )
-                        }
-                    ) {
-                        Text("Teslimat (50)")
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
-                            orchestrator.updateTimer(
-                                IslandPayload.Timer(
-                                    id = "timer_1",
-                                    label = "14:28",
-                                    targetEpochMillis = System.currentTimeMillis() + 868_000L
-                                )
-                            )
-                        }
-                    ) {
-                        Text("Sayaç (65)")
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
-                            orchestrator.updateNavigation(
-                                IslandPayload.Navigation(
-                                    id = "nav_1",
-                                    maneuverDistance = "250 m",
-                                    instruction = "Atatürk Blv. yönüne sağa dönün",
-                                    etaText = "14 dk"
-                                )
-                            )
-                        }
-                    ) {
-                        Text("Navigasyon (75)")
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
-                            orchestrator.postTransientAlert(
-                                IslandPayload.TransientSystemAlert(
-                                    id = "alert_${System.currentTimeMillis()}",
-                                    title = "Süper Hızlı Şarj",
-                                    subtitle = "45W PD Bağlandı",
-                                    badgeText = "%84"
-                                )
-                            )
-                        }
-                    ) {
-                        Text("3.5sn Uyarı (90)")
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
-                            orchestrator.updateCall(
-                                IslandPayload.IncomingCall(
-                                    id = "call_1",
-                                    callerName = "Ahmet Yılmaz",
-                                    appName = "Telefon"
-                                )
-                            )
-                        }
-                    ) {
-                        Text("Gelen Arama (100)")
-                    }
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedButton(
-                        onClick = { orchestrator.collapseToCompact() },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Küçült", color = Color.White)
-                    }
-                    OutlinedButton(
-                        onClick = { orchestrator.swapSplitOrder() },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Split Değiştir", color = Color.White)
-                    }
-                    OutlinedButton(
-                        onClick = { orchestrator.clearAll() },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Sıfırla (%0)", color = Color(0xFFFF453A))
-                    }
-                }
-            }
-        }
-
-        // 3. Kamera Deliği (DisplayCutout) 0.5dp Hassas Kalibrasyon
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF18181C)),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF16161B)),
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -330,45 +277,236 @@ fun IslandControlDashboard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Kamera Deliği Kalibrasyonu (0.5dp)",
+                        text = "Kamera Deliği Kalibrasyonu",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp
+                        fontSize = 16.sp
                     )
                     OutlinedButton(
-                        onClick = { IslandAccessibilityService.updateCalibrationOffsets(0f, 0f) }
+                        onClick = { IslandServiceBridge.resetOffsets() }
                     ) {
-                        Text("Sıfırla", color = Color.White, fontSize = 12.sp)
+                        Text("Sıfırla (0px)", color = Color.White, fontSize = 12.sp)
                     }
                 }
 
                 Text(
-                    text = "Yatay Ofset (X): ${offsetXDp} dp",
+                    text = "X Ekseni Ofseti: ${if (offsetXPx > 0) "+$offsetXPx" else "$offsetXPx"} px (-50px .. +50px)",
                     color = Color(0xFFAEAEB2),
                     fontSize = 13.sp
                 )
                 Slider(
-                    value = offsetXDp,
-                    onValueChange = { raw ->
-                        val snapped = (raw * 2f).roundToInt() / 2f
-                        IslandAccessibilityService.updateCalibrationOffsets(snapped, offsetYDp)
+                    value = offsetXPx.toFloat(),
+                    onValueChange = { value ->
+                        IslandServiceBridge.offsetXFlow.value = value.roundToInt().coerceIn(-50, 50)
                     },
-                    valueRange = -20f..20f
+                    valueRange = -50f..50f
                 )
 
                 Text(
-                    text = "Dikey Ofset (Y): ${offsetYDp} dp",
+                    text = "Y Ekseni Ofseti: ${if (offsetYPx > 0) "+$offsetYPx" else "$offsetYPx"} px (-30px .. +50px)",
                     color = Color(0xFFAEAEB2),
                     fontSize = 13.sp
                 )
                 Slider(
-                    value = offsetYDp,
-                    onValueChange = { raw ->
-                        val snapped = (raw * 2f).roundToInt() / 2f
-                        IslandAccessibilityService.updateCalibrationOffsets(offsetXDp, snapped)
+                    value = offsetYPx.toFloat(),
+                    onValueChange = { value ->
+                        IslandServiceBridge.offsetYFlow.value = value.roundToInt().coerceIn(-30, 50)
                     },
-                    valueRange = -20f..20f
+                    valueRange = -30f..50f
                 )
+            }
+        }
+
+        // =========================================================================
+        // c) CANLI DURUM SİMÜLATÖRÜ (IslandServiceBridge.orchestrator Test Butonları)
+        // =========================================================================
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF16161B)),
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Canlı Durum Simülatörü",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+
+                // 1. Medya Simüle Et
+                FilledTonalButton(
+                    onClick = {
+                        orchestrator.updateCall(null)
+                        orchestrator.updateNavigation(null)
+                        orchestrator.updateDelivery(null)
+                        orchestrator.updateMedia(
+                            IslandPayload.Media(
+                                id = "sim_media",
+                                trackTitle = "Blinding Lights",
+                                artistName = "The Weeknd • After Hours",
+                                isPlaying = true,
+                                progressFraction = 0.42f,
+                                durationMs = 200_000L,
+                                packageName = "Spotify"
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Medya Simüle Et")
+                }
+
+                // 2. Navigasyon Simüle Et
+                FilledTonalButton(
+                    onClick = {
+                        orchestrator.updateCall(null)
+                        orchestrator.updateMedia(null)
+                        orchestrator.updateDelivery(null)
+                        orchestrator.updateNavigation(
+                            IslandPayload.Navigation(
+                                id = "sim_nav",
+                                maneuverDistance = "250 m",
+                                instruction = "Atatürk Blv. yönüne sağa dönün",
+                                etaText = "14 dk"
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Navigasyon Simüle Et")
+                }
+
+                // 3. Split (Medya + Navigasyon) Simüle Et (AGSL / Metaball Sıvı Ayrışma)
+                FilledTonalButton(
+                    onClick = {
+                        orchestrator.updateCall(null)
+                        orchestrator.collapseToCompact()
+                        orchestrator.updateMedia(
+                            IslandPayload.Media(
+                                id = "sim_media",
+                                trackTitle = "Starboy",
+                                artistName = "The Weeknd • Daft Punk",
+                                isPlaying = true,
+                                progressFraction = 0.64f,
+                                durationMs = 230_000L,
+                                packageName = "Spotify"
+                            )
+                        )
+                        orchestrator.updateNavigation(
+                            IslandPayload.Navigation(
+                                id = "sim_nav",
+                                maneuverDistance = "250 m",
+                                instruction = "Atatürk Blv. yönüne sağa dönün",
+                                etaText = "14 dk"
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Split (Medya + Navigasyon) Simüle Et")
+                }
+
+                // 4. Gelen Arama Simüle Et
+                FilledTonalButton(
+                    onClick = {
+                        orchestrator.updateCall(
+                            IslandPayload.IncomingCall(
+                                id = "sim_call_${System.currentTimeMillis()}",
+                                callerName = "Ahmet Yılmaz",
+                                appName = "Telefon"
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Gelen Arama Simüle Et")
+                }
+
+                // 5. Şarj Uyarısı (Transient) Gönder
+                FilledTonalButton(
+                    onClick = {
+                        val snapshot = HardwareTelemetryManager.sampleCurrentChargingState(context)
+                        orchestrator.postTransientAlert(
+                            IslandPayload.TransientSystemAlert(
+                                id = "sim_alert_${System.currentTimeMillis()}",
+                                title = snapshot.title,
+                                subtitle = snapshot.subtitle,
+                                badgeText = snapshot.badgeText,
+                                accentColor = snapshot.accentColor
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Şarj Uyarısı (Anlık Watt) Gönder")
+                }
+
+                // Ek: Kademeli El Feneri (API 33+ Torch) Kartını Aç
+                FilledTonalButton(
+                    onClick = {
+                        IslandServiceBridge.dispatchTriggerTorchIslandCard()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Kademeli El Feneri (Torch) Simüle Et")
+                }
+
+                // Ek: Canlı Teslimat Simüle Et (Expanded Delivery Kartını test etmek için)
+                FilledTonalButton(
+                    onClick = {
+                        orchestrator.updateCall(null)
+                        orchestrator.updateNavigation(null)
+                        orchestrator.updateMedia(null)
+                        orchestrator.updateDelivery(
+                            IslandPayload.Delivery(
+                                id = "sim_delivery",
+                                title = "GetirYemek • Sipariş Yolda",
+                                statusText = "Kurye adresinize yaklaşıyor",
+                                shortEtaText = "6 dk",
+                                progressFraction = 0.72f
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Canlı Teslimat Simüle Et")
+                }
+
+                // Ek: Notch Shelf (Çentik Sepeti) Simüle Et
+                FilledTonalButton(
+                    onClick = {
+                        orchestrator.updateCall(null)
+                        orchestrator.updateNavigation(null)
+                        orchestrator.updateMedia(null)
+                        orchestrator.updateDelivery(null)
+                        orchestrator.updateShelf(
+                            IslandPayload.NotchShelf(
+                                id = "notch_shelf",
+                                itemsCount = 2,
+                                latestLabel = "Ekran Görüntüsü ve Bağlantı"
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Notch Shelf (Çentik Sepeti) Simüle Et")
+                }
+
+                // 6. Adayı Sıfırla (Hidden)
+                Button(
+                    onClick = { orchestrator.clearAll() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3A1D1E)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Adayı Sıfırla (Hidden)",
+                        color = Color(0xFFFF453A),
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }

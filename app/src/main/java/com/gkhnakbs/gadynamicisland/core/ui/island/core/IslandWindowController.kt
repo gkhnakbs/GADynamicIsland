@@ -3,7 +3,6 @@ package com.gkhnakbs.gadynamicisland.core.ui.island.core
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -69,10 +68,8 @@ class IslandWindowController(
         width = 0
         height = 0
         flags = BASE_COMPACT_FLAGS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        }
+        layoutInDisplayCutoutMode =
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
     }
 
     companion object {
@@ -156,20 +153,30 @@ class IslandWindowController(
     }
 
     /**
-     * OEM sapmaları için 0.5dp hassasiyetinde kullanıcı kalibrasyon ofsetlerini günceller.
+     * IslandServiceBridge üzerinden gelen piksel (px) cinsinden X/Y kalibrasyon ofsetlerini
+     * anlık olarak uygular.
      */
-    fun updateUserCalibrationDp(composeView: View?, offsetXDp: Float, offsetYDp: Float) {
-        val newXPx = (offsetXDp * density).roundToInt()
-        val newYPx = (offsetYDp * density).roundToInt()
-        if (userOffsetXInPx == newXPx && userOffsetYInPx == newYPx) return
-        userOffsetXInPx = newXPx
-        userOffsetYInPx = newYPx
+    fun updateUserOffsetsInPx(composeView: View?, offsetXPx: Int, offsetYPx: Int) {
+        if (userOffsetXInPx == offsetXPx && userOffsetYInPx == offsetYPx) return
+        userOffsetXInPx = offsetXPx
+        userOffsetYInPx = offsetYPx
 
         if (isViewAttached && composeView != null && currentProfile != null && currentProfile != WindowBoundsProfile.ZERO_HIDDEN) {
             layoutParams.x = cutoutGeometry.centerX + userOffsetXInPx
             layoutParams.y = cutoutGeometry.topY + userOffsetYInPx
             windowManager.updateViewLayout(composeView, layoutParams)
         }
+    }
+
+    /**
+     * OEM sapmaları için 0.5dp hassasiyetinde kullanıcı kalibrasyon ofsetlerini günceller.
+     */
+    fun updateUserCalibrationDp(composeView: View?, offsetXDp: Float, offsetYDp: Float) {
+        updateUserOffsetsInPx(
+            composeView = composeView,
+            offsetXPx = (offsetXDp * density).roundToInt(),
+            offsetYPx = (offsetYDp * density).roundToInt()
+        )
     }
 
     /**

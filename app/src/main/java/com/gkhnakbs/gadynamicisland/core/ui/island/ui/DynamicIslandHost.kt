@@ -2,38 +2,20 @@ package com.gkhnakbs.gadynamicisland.core.ui.island.ui
 
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
@@ -41,18 +23,16 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
-import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
 import kotlin.math.min
 
 /**
@@ -62,27 +42,31 @@ import kotlin.math.min
 @Composable
 fun DynamicIslandHost(
     orchestrator: IslandEventOrchestrator,
-    cutoutDeadZoneWidth: Dp = 32.dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    cutoutDeadZoneWidth: Dp = 32.dp
 ) {
     val uiState by orchestrator.uiState.collectAsStateWithLifecycle()
 
     if (uiState is IslandUiState.Hidden) return
 
     val targetWidth = when (uiState) {
-        is IslandUiState.Compact -> 168.dp
-        is IslandUiState.Split -> 228.dp
-        is IslandUiState.Expanded -> 364.dp
+        is IslandUiState.Compact -> ObsidianMetrics.CompactWidth
+        is IslandUiState.Split -> ObsidianMetrics.SplitTotalWidth
+        is IslandUiState.Expanded -> ObsidianMetrics.ExpandedWidth
         IslandUiState.Hidden -> 0.dp
     }
 
     val targetHeight = when (uiState) {
-        is IslandUiState.Compact, is IslandUiState.Split -> 36.dp
-        is IslandUiState.Expanded -> 176.dp
+        is IslandUiState.Compact, is IslandUiState.Split -> ObsidianMetrics.CompactHeight
+        is IslandUiState.Expanded -> ObsidianMetrics.ExpandedHeight
         IslandUiState.Hidden -> 0.dp
     }
 
-    val targetCorner = if (uiState is IslandUiState.Expanded) 38.dp else 50.dp
+    val targetCorner = if (uiState is IslandUiState.Expanded) {
+        ObsidianMetrics.ExpandedCornerRadius
+    } else {
+        50.dp
+    }
 
     // Faz Atlama (Phase-Skipping) için State nesnelerinin .value değerleri
     // Composition içinde DEĞİL, doğrudan Layout ve Draw fazlarında okunur (0 Recomposition).
@@ -110,16 +94,26 @@ fun DynamicIslandHost(
     ) {
         if (uiState is IslandUiState.Split) {
             val splitState = uiState as IslandUiState.Split
-            SplitMetaballContainer(
-                splitState = splitState,
-                animWidthState = { animWidthState.value },
-                animHeightState = { animHeightState.value },
-                cutoutDeadZoneWidth = cutoutDeadZoneWidth,
-                onExpandPrimary = { orchestrator.expandPayload(splitState.primary.id) },
-                onExpandSecondary = { orchestrator.expandPayload(splitState.secondary.id) },
-                onSwapOrder = { orchestrator.swapSplitOrder() }
-            )
+            Box(
+                modifier = Modifier.layout { measurable, constraints ->
+                    val wPx = animWidthState.value.roundToPx().coerceIn(0, constraints.maxWidth)
+                    val hPx = animHeightState.value.roundToPx().coerceIn(0, constraints.maxHeight)
+                    val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
+                    layout(wPx, hPx) {
+                        placeable.placeRelative(0, 0)
+                    }
+                }
+            ) {
+                IslandSplitMetaballContent(
+                    splitState = splitState,
+                    cutoutDeadZoneWidth = cutoutDeadZoneWidth,
+                    onExpandPrimary = { id -> orchestrator.expandPayload(id) },
+                    onExpandSecondary = { id -> orchestrator.expandPayload(id) },
+                    onSwapOrder = { orchestrator.swapSplitOrder() }
+                )
+            }
         } else {
+            val isExpanded = uiState is IslandUiState.Expanded
             Box(
                 modifier = Modifier
                     // 1. Faz Atlama (Phase-Skipping): Boyutlandırma yalnızca Layout fazında çalışır
@@ -140,9 +134,11 @@ fun DynamicIslandHost(
                     // 3. Faz Atlama (Phase-Skipping): OLED #000000 zemin ve 1dp iç kontur Draw fazında çizilir
                     .drawWithCache {
                         val strokeWidthPx = 1.dp.toPx()
-                        val borderBrush = Brush.verticalGradient(
-                            colors = listOf(Color(0xFF2A2A2E), Color(0xFF121214))
-                        )
+                        val borderBrush = if (isExpanded) {
+                            ObsidianColors.ExpandedRimBorderBrush
+                        } else {
+                            ObsidianColors.SubtleSurfaceBorderBrush
+                        }
                         val outerPath = Path()
                         val borderPath = Path()
                         var cachedW = -1f
@@ -171,8 +167,8 @@ fun DynamicIslandHost(
                                 )
                             }
 
-                            // Tam siyah OLED kamera maskeleme zemini (#000000)
-                            drawPath(path = outerPath, color = Color.Black)
+                            // Tam siyah OLED kamera maskeleme zemini (#000000 VoidBase)
+                            drawPath(path = outerPath, color = ObsidianColors.VoidBase)
 
                             // İçerik
                             drawContent()
@@ -204,325 +200,38 @@ fun DynamicIslandHost(
                             }
                         )
                     }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .then(
+                        if (isExpanded) {
+                            Modifier
+                        } else {
+                            Modifier.padding(
+                                horizontal = ObsidianMetrics.CompactPaddingHorizontal,
+                                vertical = ObsidianMetrics.CompactPaddingVertical
+                            )
+                        }
+                    )
             ) {
                 when (val state = uiState) {
                     is IslandUiState.Compact -> {
-                        CompactPillContent(
+                        IslandCompactContent(
                             payload = state.payload,
                             cutoutDeadZoneWidth = cutoutDeadZoneWidth
                         )
                     }
+
                     is IslandUiState.Expanded -> {
-                        ExpandedCardSkeletonContent(
+                        IslandExpandedContent(
                             payload = state.payload,
-                            onCollapse = { orchestrator.collapseToCompact() },
-                            onDismiss = { orchestrator.dismissPayload(state.payload.id) }
+                            orchestrator = orchestrator
                         )
                     }
+
                     is IslandUiState.Split -> Unit
                     IslandUiState.Hidden -> Unit
                 }
             }
         }
     }
-}
-
-@Composable
-private fun CompactPillContent(
-    payload: IslandPayload,
-    cutoutDeadZoneWidth: Dp
-) {
-    Row(
-        modifier = Modifier.fillMaxSize(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        // Sol Slot (İkon / Albüm Kapağı / Durum Noktası)
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.CenterStart
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                AccentBadgeDot(color = payload.accentColor)
-                Text(
-                    text = payload.compactLeftLabel(),
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
-        // Kamera Deliği Ölü Bölgesi (Physical Cutout Dead-Zone)
-        Spacer(modifier = Modifier.width(cutoutDeadZoneWidth))
-
-        // Sağ Slot (Mesafe / Dalga / Sayaç / Durum)
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.CenterEnd
-        ) {
-            Text(
-                text = payload.compactRightLabel(),
-                color = payload.accentColor,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
-@Composable
-private fun SplitMetaballContainer(
-    splitState: IslandUiState.Split,
-    animWidthState: () -> Dp,
-    animHeightState: () -> Dp,
-    cutoutDeadZoneWidth: Dp,
-    onExpandPrimary: () -> Unit,
-    onExpandSecondary: () -> Unit,
-    onSwapOrder: () -> Unit
-) {
-    val borderBrush = Brush.verticalGradient(
-        colors = listOf(Color(0xFF2A2A2E), Color(0xFF121214))
-    )
-    Row(
-        modifier = Modifier
-            .layout { measurable, constraints ->
-                val wPx = animWidthState().roundToPx().coerceIn(0, constraints.maxWidth)
-                val hPx = animHeightState().roundToPx().coerceIn(0, constraints.maxHeight)
-                val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
-                layout(wPx, hPx) {
-                    placeable.placeRelative(0, 0)
-                }
-            },
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        // Sol Ana Kapsül
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(50))
-                .background(Color.Black)
-                .drawWithCache {
-                    val strokePx = 1.dp.toPx()
-                    onDrawWithContent {
-                        drawContent()
-                        drawRoundRect(
-                            brush = borderBrush,
-                            topLeft = Offset(strokePx * 0.5f, strokePx * 0.5f),
-                            size = Size(size.width - strokePx, size.height - strokePx),
-                            cornerRadius = CornerRadius(size.height * 0.5f, size.height * 0.5f),
-                            style = Stroke(width = strokePx)
-                        )
-                    }
-                }
-                .pointerInput(splitState.primary.id) {
-                    detectTapGestures(
-                        onTap = { onExpandPrimary() },
-                        onLongPress = { onSwapOrder() }
-                    )
-                }
-                .padding(horizontal = 10.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            CompactPillContent(
-                payload = splitState.primary,
-                cutoutDeadZoneWidth = cutoutDeadZoneWidth
-            )
-        }
-
-        // Sağdan Kopan Dairesel Damla (Secondary Bubble)
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(Color.Black)
-                .drawWithCache {
-                    val strokePx = 1.dp.toPx()
-                    onDrawWithContent {
-                        drawContent()
-                        drawCircle(
-                            brush = borderBrush,
-                            radius = (size.minDimension - strokePx) * 0.5f,
-                            style = Stroke(width = strokePx)
-                        )
-                    }
-                }
-                .pointerInput(splitState.secondary.id) {
-                    detectTapGestures(
-                        onTap = { onExpandSecondary() },
-                        onLongPress = { onSwapOrder() }
-                    )
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            AccentBadgeDot(color = splitState.secondary.accentColor, sizeDp = 12.dp)
-        }
-    }
-}
-
-@Composable
-private fun ExpandedCardSkeletonContent(
-    payload: IslandPayload,
-    onCollapse: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        // Üst Başlık Satırı (Kamera deliği etrafından kaçınarak yerleşir)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AccentBadgeDot(color = payload.accentColor, sizeDp = 10.dp)
-                Text(
-                    text = payload.expandedCategoryTitle(),
-                    color = payload.accentColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-            Text(
-                text = payload.compactRightLabel(),
-                color = Color(0xFFAEAEB2),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-            )
-        }
-
-        // Orta Ana İçerik
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = payload.expandedHeadline(),
-                color = Color.White,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = payload.expandedSubline(),
-                color = Color(0xFF8E8E93),
-                fontSize = 13.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        // Alt Etkileşim Çubuğu
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(0xFF1C1C1E))
-                    .pointerInput(Unit) { detectTapGestures(onTap = { onCollapse() }) }
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-            ) {
-                Text(
-                    text = "Küçült",
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(payload.accentColor.copy(alpha = 0.2f))
-                    .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) }
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-            ) {
-                Text(
-                    text = "Kapat",
-                    color = payload.accentColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AccentBadgeDot(
-    color: Color,
-    sizeDp: Dp = 8.dp
-) {
-    Canvas(modifier = Modifier.size(sizeDp)) {
-        drawCircle(color = color)
-    }
-}
-
-private fun IslandPayload.compactLeftLabel(): String = when (this) {
-    is IslandPayload.IncomingCall -> callerName
-    is IslandPayload.TransientSystemAlert -> title
-    is IslandPayload.Navigation -> maneuverDistance
-    is IslandPayload.Timer -> label
-    is IslandPayload.Delivery -> title
-    is IslandPayload.Media -> trackTitle
-    is IslandPayload.NotchShelf -> "Sepet ($itemsCount)"
-}
-
-private fun IslandPayload.compactRightLabel(): String = when (this) {
-    is IslandPayload.IncomingCall -> "Arama"
-    is IslandPayload.TransientSystemAlert -> badgeText
-    is IslandPayload.Navigation -> etaText ?: "Rota"
-    is IslandPayload.Timer -> if (isPaused) "Duraklatıldı" else "Sayaç"
-    is IslandPayload.Delivery -> shortEtaText
-    is IslandPayload.Media -> if (isPlaying) "♫" else "Durdu"
-    is IslandPayload.NotchShelf -> latestLabel
-}
-
-private fun IslandPayload.expandedCategoryTitle(): String = when (this) {
-    is IslandPayload.IncomingCall -> appName
-    is IslandPayload.TransientSystemAlert -> "Sistem Uyarısı"
-    is IslandPayload.Navigation -> "Navigasyon"
-    is IslandPayload.Timer -> "Zamanlayıcı"
-    is IslandPayload.Delivery -> "Canlı Teslimat"
-    is IslandPayload.Media -> packageName.ifEmpty { "Medya Oynatıcı" }
-    is IslandPayload.NotchShelf -> "Notch Shelf"
-}
-
-private fun IslandPayload.expandedHeadline(): String = when (this) {
-    is IslandPayload.IncomingCall -> callerName
-    is IslandPayload.TransientSystemAlert -> title
-    is IslandPayload.Navigation -> "$maneuverDistance • $instruction"
-    is IslandPayload.Timer -> label
-    is IslandPayload.Delivery -> title
-    is IslandPayload.Media -> trackTitle
-    is IslandPayload.NotchShelf -> "$itemsCount Öğe Hazır"
-}
-
-private fun IslandPayload.expandedSubline(): String = when (this) {
-    is IslandPayload.IncomingCall -> "Gelen arama..."
-    is IslandPayload.TransientSystemAlert -> subtitle
-    is IslandPayload.Navigation -> etaText?.let { "Tahmini varış: $it" } ?: "Rota devam ediyor"
-    is IslandPayload.Timer -> if (isPaused) "Duraklatıldı" else "Geri sayım aktif"
-    is IslandPayload.Delivery -> "$statusText • ${(progressFraction * 100).toInt()}%"
-    is IslandPayload.Media -> artistName
-    is IslandPayload.NotchShelf -> latestLabel
 }
 
 /**
@@ -565,8 +274,6 @@ internal fun populateSquirclePath(
     val maxRadius = min(width, height) * 0.5f
     val r = cornerRadius.coerceIn(0f, maxRadius)
 
-    // Kapsül (Pill) modunda yarıçap maksimuma ulaştığında RoundRect en hızlı GPU yoludur;
-    // Kart (Expanded) modunda sürekli eğrilik (smoothing) için kübik Bezier kontrol noktaları kullanılır.
     if (r >= maxRadius * 0.95f) {
         path.addRoundRect(
             RoundRect(
@@ -587,28 +294,24 @@ internal fun populateSquirclePath(
     val bottom = offsetY + height
 
     path.moveTo(left + cornerExtent, top)
-    // Üst kenar ve sağ-üst squircle köşesi
     path.lineTo(right - cornerExtent, top)
     path.cubicTo(
         right - r + controlDist, top,
         right, top + r - controlDist,
         right, top + cornerExtent
     )
-    // Sağ kenar ve sağ-alt squircle köşesi
     path.lineTo(right, bottom - cornerExtent)
     path.cubicTo(
         right, bottom - r + controlDist,
         right - r + controlDist, bottom,
         right - cornerExtent, bottom
     )
-    // Alt kenar ve sol-alt squircle köşesi
     path.lineTo(left + cornerExtent, bottom)
     path.cubicTo(
         left + r - controlDist, bottom,
         left, bottom - r + controlDist,
         left, bottom - cornerExtent
     )
-    // Sol kenar ve sol-üst squircle köşesi
     path.lineTo(left, top + cornerExtent)
     path.cubicTo(
         left, top + r - controlDist,
