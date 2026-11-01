@@ -37,9 +37,12 @@ object ObsidianColors {
     val ExpandedRimTop = Color(0x26FFFFFF)
     val ExpandedRimBottom = Color(0x05FFFFFF)
 
-    /** Status Chip & Micro Action Borders / Fills: rgba(255,255,255,0.06) & rgba(255,255,255,0.08) */
+    /** Status Chip & Micro Action Borders / Fills: rgba(255,255,255,0.05..0.15) */
+    val SubtleWhite05 = Color(0x0DFFFFFF)
     val SubtleWhite06 = Color(0x0FFFFFFF)
     val SubtleWhite08 = Color(0x14FFFFFF)
+    val SubtleWhite10 = Color(0x1AFFFFFF)
+    val SubtleWhite15 = Color(0x26FFFFFF)
 
     // =========================================================================
     // 2. FUNCTIONAL STATUS ACCENTS (Canlı Durum Vurgu Renkleri)
@@ -113,6 +116,7 @@ object ObsidianColors {
 
     val PrimaryFixed = Color(0xFF50FFAF)
     val PrimaryFixedDim = Color(0xFF00E293)
+    val PrimaryDim = PrimaryFixedDim
     val OnPrimaryFixed = Color(0xFF002111)
     val OnPrimaryFixedVariant = Color(0xFF005232)
 

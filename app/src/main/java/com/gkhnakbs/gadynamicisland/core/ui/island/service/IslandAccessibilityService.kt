@@ -103,7 +103,12 @@ class IslandAccessibilityService : AccessibilityService() {
             context = this@IslandAccessibilityService,
             onOutsideTouch = {
                 if (orchestrator.uiState.value is IslandUiState.Expanded) {
-                    orchestrator.collapseToCompact()
+                    orchestrator.collapseToCompact(fromOutsideTouch = true)
+                }
+            },
+            onSwipeDownStatusBar = {
+                if (orchestrator.uiState.value !is IslandUiState.Expanded) {
+                    performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
                 }
             },
             onTouchActiveChanged = { isTouching ->
@@ -240,10 +245,15 @@ class IslandAccessibilityService : AccessibilityService() {
 private class IslandOverlayComposeView(
     context: Context,
     private val onOutsideTouch: () -> Unit,
+    private val onSwipeDownStatusBar: () -> Unit,
     private val onTouchActiveChanged: (Boolean) -> Unit
 ) : AbstractComposeView(context) {
 
     private val contentState = mutableStateOf<(@Composable () -> Unit)?>(null)
+    private val swipeDownThresholdPx: Float = 16f * context.resources.displayMetrics.density
+    private var downRawX: Float = 0f
+    private var downRawY: Float = 0f
+    private var swipeDownDispatched: Boolean = false
 
     @Suppress("RedundantVisibilityModifier")
     protected override var shouldCreateCompositionOnAttachedToWindow: Boolean = false
@@ -271,10 +281,34 @@ private class IslandOverlayComposeView(
                 return false
             }
             MotionEvent.ACTION_DOWN -> {
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                swipeDownDispatched = false
                 onTouchActiveChanged(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!swipeDownDispatched) {
+                    val dy = ev.rawY - downRawY
+                    val dx = kotlin.math.abs(ev.rawX - downRawX)
+                    if (dy >= swipeDownThresholdPx && dy > dx * 1.25f) {
+                        swipeDownDispatched = true
+                        onTouchActiveChanged(false)
+                        onSwipeDownStatusBar()
+                        val cancelEvent = MotionEvent.obtain(ev).apply {
+                            action = MotionEvent.ACTION_CANCEL
+                        }
+                        super.dispatchTouchEvent(cancelEvent)
+                        cancelEvent.recycle()
+                        return true
+                    }
+                }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 onTouchActiveChanged(false)
+                if (swipeDownDispatched) {
+                    swipeDownDispatched = false
+                    return true
+                }
             }
         }
         return super.dispatchTouchEvent(ev)

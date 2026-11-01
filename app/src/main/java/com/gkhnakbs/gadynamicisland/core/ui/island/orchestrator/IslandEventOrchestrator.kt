@@ -1,6 +1,7 @@
 package com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator
 
 import android.app.PendingIntent
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -34,6 +35,13 @@ enum class WindowBoundsProfile {
     COMPACT_PILL,
     SPLIT_METABALL,
     EXPANDED_CARD
+}
+
+@Immutable
+enum class AudioOutputRoute {
+    SPEAKER,
+    BLUETOOTH,
+    HEADPHONES
 }
 
 @Immutable
@@ -117,6 +125,8 @@ sealed interface IslandPayload {
         val isPlaying: Boolean = true,
         val progressFraction: Float = 0f,
         val packageName: String = "",
+        val audioOutputName: String = "Hoparlör",
+        val audioRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER,
         val timelineAnchorRealtimeMs: Long = 0L,
         val anchorPositionMs: Long = 0L,
         val durationMs: Long = 0L,
@@ -200,6 +210,8 @@ class IslandEventOrchestrator(
     private var transientJob: Job? = null
     private var watchdogJob: Job? = null
     private var shrinkBoundsDelayJob: Job? = null
+    @Volatile
+    private var lastOutsideCollapseRealtimeMs: Long = 0L
 
     val uiState: StateFlow<IslandUiState> = combine(
         callFlow,
@@ -333,6 +345,10 @@ class IslandEventOrchestrator(
     }
 
     fun expandPayload(id: String, requiresKeyboardFocus: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastOutsideCollapseRealtimeMs > 0L && now - lastOutsideCollapseRealtimeMs < OUTSIDE_TOUCH_GUARD_MS) {
+            return
+        }
         shrinkBoundsDelayJob?.cancel()
         controlState.update {
             it.copy(
@@ -345,12 +361,16 @@ class IslandEventOrchestrator(
     }
 
     /**
-     * Yalnızca ada şu anda Expanded durumdaysa küçültme işlemini ve 350ms
+     * Yalnızca ada şu anda Expanded durumdaysa küçültme işlemini ve 450ms
      * hibrit bounding-box koruma gecikmesini tetikler.
      */
-    fun collapseToCompact() {
+    fun collapseToCompact(fromOutsideTouch: Boolean = false) {
         val currentUi = uiState.value
         if (currentUi !is IslandUiState.Expanded) return
+
+        if (fromOutsideTouch) {
+            lastOutsideCollapseRealtimeMs = SystemClock.elapsedRealtime()
+        }
 
         watchdogJob?.cancel()
         val activeCall = callFlow.value
@@ -409,6 +429,7 @@ class IslandEventOrchestrator(
         transientJob?.cancel()
         watchdogJob?.cancel()
         shrinkBoundsDelayJob?.cancel()
+        lastOutsideCollapseRealtimeMs = 0L
         callFlow.value = null
         transientFlow.value = null
         navigationFlow.value = null
@@ -428,8 +449,9 @@ class IslandEventOrchestrator(
     }
 
     companion object {
-        const val COLLAPSE_WINDOW_HOLD_DELAY_MS = 350L
+        const val COLLAPSE_WINDOW_HOLD_DELAY_MS = 450L
         const val EXPANDED_WATCHDOG_TIMEOUT_MS = 6000L
+        private const val OUTSIDE_TOUCH_GUARD_MS = 320L
 
         /**
          * Servis ve UI bileşenleri arasında paylaşılan varsayılan orkestratör örneği.

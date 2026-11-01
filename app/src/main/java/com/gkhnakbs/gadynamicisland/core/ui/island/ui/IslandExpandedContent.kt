@@ -2,6 +2,7 @@ package com.gkhnakbs.gadynamicisland.core.ui.island.ui
 
 import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,13 +18,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,31 +37,28 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.TorchStrengthController
 import com.gkhnakbs.gadynamicisland.core.ui.island.media.MediaTimelineAnchor
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.AudioOutputRoute
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianRadius
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianTypography
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 /**
- * Expanded (Genişlemiş Kart - 364x176.dp) modundaki zengin görsel içerik katmanı.
- * Tüm çizimler OLED #000000 zemin üzerinde yüksek kontrast ve sıfır-tahsisli (drawWithCache)
- * GPU katmanlarıyla gerçekleştirilir.
+ * Stitch "Dynamic Island Bento Spec" (Section B & Section C) ile birebir uyumlu,
+ * OLED #000000 zemin, Geist tabular-nums tipografi ve sıfır-tahsisli (drawWithCache)
+ * GPU katmanlarıyla çalışan Expanded (Genişlemiş Kart - 364x180.dp) içerik katmanı.
  */
 @Composable
 fun IslandExpandedContent(
@@ -65,11 +66,10 @@ fun IslandExpandedContent(
     orchestrator: IslandEventOrchestrator,
     modifier: Modifier = Modifier
 ) {
-    // Kamera deliğinin (top-center) üst metinlerle çakışmaması için üstten güvenli boşluk
     Box(
         modifier = modifier
             .fillMaxSize()
-            .padding(start = 12.dp, end = 12.dp, top = 16.dp, bottom = 10.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         when (payload) {
             is IslandPayload.Media -> ExpandedMediaCard(
@@ -110,10 +110,10 @@ fun IslandExpandedContent(
 }
 
 // =============================================================================
-// 1. GENİŞLEMİŞ MEDYA KONTROL KARTI (56.dp Kapak, Seekbar, Önceki/Oynat/Sonraki)
+// 1. PRO MEDIA CONTROLLER CARD (Stitch Section B.1)
 // =============================================================================
 @Composable
-private fun ExpandedMediaCard(
+internal fun ExpandedMediaCard(
     media: IslandPayload.Media
 ) {
     // Uyarı #2 (Do Not Touch): while(isPlaying) { delay(1000) } döngüsü KULLANILMAZ.
@@ -126,7 +126,7 @@ private fun ExpandedMediaCard(
         media.isPlaying,
         media.progressFraction
     ) {
-        val effectiveDuration = if (media.durationMs > 0L) media.durationMs else 210_000L
+        val effectiveDuration = if (media.durationMs > 0L) media.durationMs else 239_000L
         val effectiveAnchorPos = if (media.anchorPositionMs > 0L || media.timelineAnchorRealtimeMs > 0L) {
             media.anchorPositionMs
         } else {
@@ -148,6 +148,7 @@ private fun ExpandedMediaCard(
 
     // Draw fazını tetikleyen primitive float state (Composition fazında okunmaz -> 0 Recomposition)
     val drawTickState = remember { mutableFloatStateOf(0f) }
+    var isFavorite by remember { mutableStateOf(true) }
 
     LaunchedEffect(timelineAnchor.isPlaying) {
         if (!timelineAnchor.isPlaying) return@LaunchedEffect
@@ -171,14 +172,15 @@ private fun ExpandedMediaCard(
         modifier = Modifier
             .fillMaxSize()
             .drawWithCache {
-                // Albüm kapağının arkasına hafif ambient (ortam) parlama efekti
+                // Stitch Spec: Ambient Radial Backlight Glow (-top-12 -left-12 w-48 h-48)
                 val ambientBrush = Brush.radialGradient(
                     colors = listOf(
-                        media.accentColor.copy(alpha = 0.22f),
+                        ObsidianColors.SecondaryContainer.copy(alpha = 0.14f),
+                        media.accentColor.copy(alpha = 0.08f),
                         Color.Transparent
                     ),
-                    center = Offset(size.width * 0.14f, size.height * 0.28f),
-                    radius = size.width * 0.45f
+                    center = Offset(size.width * 0.15f, size.height * 0.20f),
+                    radius = size.width * 0.52f
                 )
                 onDrawBehind {
                     drawRect(brush = ambientBrush)
@@ -186,273 +188,270 @@ private fun ExpandedMediaCard(
             },
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Üst Satır: 56.dp Albüm Kapağı + Şarkı/Sanatçı + Sağ Üst Ses Çıkış İkonu & Waveform
+        // Üst Satır: 52.dp (14.dp radius) Albüm Kapağı + Başlık/Sanatçı + Buds Pro Bluetooth Pill
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            IslandPayloadBadgeIcon(
-                payload = media,
-                size = 56.dp
-            )
-
-            Column(
+            Row(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = media.trackTitle,
-                    color = ObsidianColors.TextPrimary,
-                    style = ObsidianTypography.HeadlineSm,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                IslandPayloadBadgeIcon(
+                    payload = media,
+                    size = 48.dp
                 )
-                Text(
-                    text = media.artistName,
-                    color = ObsidianColors.TextSecondary,
-                    style = ObsidianTypography.BodyMd,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = media.trackTitle,
+                        color = ObsidianColors.OnSurface,
+                        style = ObsidianTypography.HeadlineSm,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = media.artistName,
+                        color = ObsidianColors.OnSurfaceVariant,
+                        style = ObsidianTypography.BodySm,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
-            // Sağ Üst: Canlı Dalga + Ses Çıkış (Audio Output) İkonu
+            Spacer(modifier = Modifier.width(8.dp))
+
+            // Sağ Üst: Aktif Ses Çıkış Rotası Pill (Hoparlör / Bluetooth / Kulaklık)
+            val routeSymbol = when (media.audioRoute) {
+                AudioOutputRoute.BLUETOOTH -> ObsidianSymbol.BLUETOOTH_AUDIO
+                AudioOutputRoute.HEADPHONES -> ObsidianSymbol.HEADPHONES
+                AudioOutputRoute.SPEAKER -> ObsidianSymbol.VOLUME_UP
+            }
+            val routeTint = when (media.audioRoute) {
+                AudioOutputRoute.BLUETOOTH -> ObsidianColors.SecondaryContainer
+                AudioOutputRoute.HEADPHONES -> ObsidianColors.PrimaryContainer
+                AudioOutputRoute.SPEAKER -> ObsidianColors.OnSurfaceVariant
+            }
             Row(
+                modifier = Modifier
+                    .clip(ObsidianRadius.ShapeFullCapsule)
+                    .background(ObsidianColors.SurfaceContainerHigh)
+                    .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeFullCapsule)
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                DynamicColorAudioWaveform(
-                    accentColor = media.accentColor,
-                    isPlaying = media.isPlaying,
-                    modifier = Modifier.size(width = 22.dp, height = 18.dp)
+                ObsidianSymbolGlyph(
+                    symbol = routeSymbol,
+                    tint = routeTint,
+                    size = 13.dp
                 )
-                AudioOutputDeviceGlyph(accentColor = media.accentColor)
+                Text(
+                    text = media.audioOutputName.ifBlank { "Hoparlör" },
+                    color = ObsidianColors.OnSurface,
+                    style = ObsidianTypography.LabelSmTabular,
+                    maxLines = 1
+                )
             }
         }
 
-        // Orta Satır: İlerleme Çubuğu (Seekbar) ve Süre Etiketleri
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "%d:%02d".format(currentSec / 60, currentSec % 60),
-                    color = ObsidianColors.TextSecondary,
-                    style = ObsidianTypography.LabelMdTabular
-                )
+        // Orta Üst: Lyrics Synchronized Strip (♪ We're up all night to get lucky...)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(ObsidianRadius.ShapeFullCapsule)
+                .background(ObsidianColors.SurfaceContainerLowest.copy(alpha = 0.85f))
+                .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeFullCapsule)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ObsidianSymbolGlyph(
+                symbol = ObsidianSymbol.LYRICS,
+                tint = ObsidianColors.PrimaryContainer,
+                size = 13.dp
+            )
+            Text(
+                text = "♪ We're up all night to get lucky...",
+                color = ObsidianColors.PrimaryContainer,
+                style = ObsidianTypography.LabelMd,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            DynamicColorAudioWaveform(
+                accentColor = ObsidianColors.PrimaryContainer,
+                isPlaying = media.isPlaying,
+                modifier = Modifier.size(width = 18.dp, height = 12.dp)
+            )
+        }
 
-                // Faz-atlamalı GPU Seekbar: Konumu doğrudan Draw anında MediaTimelineAnchor ile hesaplar
-                Spacer(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(4.dp)
-                        .drawWithCache {
-                            val trackCorner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
-                            val trackColor = ObsidianColors.ScrubberRail
-                            onDrawBehind {
-                                // drawTickState yalnızca Draw fazını geçersiz kılmak için okunur
-                                val ignoredTick = drawTickState.floatValue
-                                val liveFraction = if (ignoredTick >= 0f) {
-                                    timelineAnchor.computeProgressFraction()
-                                } else {
-                                    0f
-                                }
+        // Orta Alt: Faz-atlamalı GPU Scrubber Bar + Tabular Süreler
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .drawWithCache {
+                        val trackCorner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
+                        val trackColor = ObsidianColors.SurfaceContainerHighest
+                        val activeFillColor = ObsidianColors.PrimaryContainer
+                        onDrawBehind {
+                            val ignoredTick = drawTickState.floatValue
+                            val liveFraction = if (ignoredTick >= 0f) {
+                                timelineAnchor.computeProgressFraction()
+                            } else {
+                                0f
+                            }
+                            drawRoundRect(
+                                color = trackColor,
+                                cornerRadius = trackCorner
+                            )
+                            val fillW = (size.width * liveFraction).coerceIn(0f, size.width)
+                            if (fillW > 0f) {
                                 drawRoundRect(
-                                    color = trackColor,
-                                    cornerRadius = trackCorner
-                                )
-                                val fillW = (size.width * liveFraction).coerceIn(0f, size.width)
-                                drawRoundRect(
-                                    color = media.accentColor,
+                                    color = activeFillColor,
                                     size = Size(fillW, size.height),
                                     cornerRadius = trackCorner
                                 )
-                                drawCircle(
-                                    color = ObsidianColors.TextPrimary,
-                                    radius = size.height * 0.95f,
-                                    center = Offset(
-                                        fillW.coerceIn(size.height, size.width - size.height),
-                                        size.height * 0.5f
-                                    )
-                                )
                             }
                         }
-                )
+                    }
+            )
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = "-%d:%02d".format(remainingSec / 60, remainingSec % 60),
-                    color = ObsidianColors.TextSecondary,
-                    style = ObsidianTypography.LabelMdTabular
+                    text = "%02d:%02d".format(currentSec / 60, currentSec % 60),
+                    color = ObsidianColors.OnSurfaceVariant,
+                    style = ObsidianTypography.LabelSmTabular
+                )
+                Text(
+                    text = "-%02d:%02d".format(remainingSec / 60, remainingSec % 60),
+                    color = ObsidianColors.OnSurfaceVariant,
+                    style = ObsidianTypography.LabelSmTabular
                 )
             }
         }
 
-        // Alt Satır: Önceki, Oynat/Duraklat, Sonraki Butonları
+        // Alt Satır: Favorite + Önceki/Oynat/Sonraki + Multi-Session Pager Dots
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Önceki Şarkı Butonu
-            MediaTransportButton(
-                type = TransportGlyphType.PREVIOUS,
-                onClick = { IslandServiceBridge.dispatchMediaSkipPrevious() }
-            )
+            // Sol: Favorite Heart Button
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { isFavorite = !isFavorite })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.FAVORITE,
+                    tint = if (isFavorite) ObsidianColors.PrimaryContainer else ObsidianColors.OnSurfaceVariant,
+                    size = 18.dp
+                )
+            }
 
-            // Oynat / Duraklat Butonu
-            MediaTransportButton(
-                type = if (media.isPlaying) TransportGlyphType.PAUSE else TransportGlyphType.PLAY,
-                isPrimary = true,
-                onClick = { IslandServiceBridge.dispatchMediaTogglePlayPause() }
-            )
+            // Merkez: Önceki, Oynat/Duraklat (Beyaz Parlak Daire), Sonraki
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                MediaTransportIconButton(
+                    symbol = ObsidianSymbol.SKIP_PREVIOUS,
+                    isPrimary = false,
+                    onClick = { IslandServiceBridge.dispatchMediaSkipPrevious() }
+                )
 
-            // Sonraki Şarkı Butonu
-            MediaTransportButton(
-                type = TransportGlyphType.NEXT,
-                onClick = { IslandServiceBridge.dispatchMediaSkipNext() }
-            )
+                MediaTransportIconButton(
+                    symbol = if (media.isPlaying) ObsidianSymbol.PAUSE else ObsidianSymbol.PLAY,
+                    isPrimary = true,
+                    onClick = { IslandServiceBridge.dispatchMediaTogglePlayPause() }
+                )
+
+                MediaTransportIconButton(
+                    symbol = ObsidianSymbol.SKIP_NEXT,
+                    isPrimary = false,
+                    onClick = { IslandServiceBridge.dispatchMediaSkipNext() }
+                )
+            }
+
+            // Sağ: Multi-session Pager Dots Pill
+            Row(
+                modifier = Modifier
+                    .clip(ObsidianRadius.ShapeFullCapsule)
+                    .background(ObsidianColors.SurfaceContainerHigh)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.PrimaryContainer)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.Outline)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.Outline)
+                )
+            }
         }
     }
 }
 
-private enum class TransportGlyphType { PREVIOUS, PLAY, PAUSE, NEXT }
-
 @Composable
-private fun MediaTransportButton(
-    type: TransportGlyphType,
-    isPrimary: Boolean = false,
+private fun MediaTransportIconButton(
+    symbol: ObsidianSymbol,
+    isPrimary: Boolean,
     onClick: () -> Unit
 ) {
-    val boxSize = if (isPrimary) 40.dp else 34.dp
+    val boxSize = if (isPrimary) 36.dp else 30.dp
     Box(
         modifier = Modifier
             .size(boxSize)
             .clip(CircleShape)
-            .background(if (isPrimary) Color(0xFF242428) else Color.Transparent)
-            .pointerInput(type) {
+            .background(if (isPrimary) ObsidianColors.OnSurface else Color.Transparent)
+            .pointerInput(symbol) {
                 detectTapGestures(onTap = { onClick() })
-            }
-            .drawWithCache {
-                val w = size.width
-                val h = size.height
-                val path = Path()
-                when (type) {
-                    TransportGlyphType.PLAY -> {
-                        path.moveTo(w * 0.38f, h * 0.28f)
-                        path.lineTo(w * 0.72f, h * 0.50f)
-                        path.lineTo(w * 0.38f, h * 0.72f)
-                        path.close()
-                    }
-                    TransportGlyphType.PREVIOUS -> {
-                        path.moveTo(w * 0.70f, h * 0.30f)
-                        path.lineTo(w * 0.38f, h * 0.50f)
-                        path.lineTo(w * 0.70f, h * 0.70f)
-                        path.close()
-                    }
-                    TransportGlyphType.NEXT -> {
-                        path.moveTo(w * 0.30f, h * 0.30f)
-                        path.lineTo(w * 0.62f, h * 0.50f)
-                        path.lineTo(w * 0.30f, h * 0.70f)
-                        path.close()
-                    }
-                    TransportGlyphType.PAUSE -> Unit
-                }
-                onDrawBehind {
-                    when (type) {
-                        TransportGlyphType.PLAY -> {
-                            drawPath(path = path, color = Color.White)
-                        }
-                        TransportGlyphType.PAUSE -> {
-                            val barW = w * 0.11f
-                            val barH = h * 0.42f
-                            val topY = (h - barH) * 0.5f
-                            drawRoundRect(
-                                color = Color.White,
-                                topLeft = Offset(w * 0.33f, topY),
-                                size = Size(barW, barH),
-                                cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f)
-                            )
-                            drawRoundRect(
-                                color = Color.White,
-                                topLeft = Offset(w * 0.56f, topY),
-                                size = Size(barW, barH),
-                                cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f)
-                            )
-                        }
-                        TransportGlyphType.PREVIOUS -> {
-                            drawPath(path = path, color = Color.White)
-                            drawLine(
-                                color = Color.White,
-                                start = Offset(w * 0.32f, h * 0.32f),
-                                end = Offset(w * 0.32f, h * 0.68f),
-                                strokeWidth = w * 0.08f,
-                                cap = StrokeCap.Round
-                            )
-                        }
-                        TransportGlyphType.NEXT -> {
-                            drawPath(path = path, color = Color.White)
-                            drawLine(
-                                color = Color.White,
-                                start = Offset(w * 0.68f, h * 0.32f),
-                                end = Offset(w * 0.68f, h * 0.68f),
-                                strokeWidth = w * 0.08f,
-                                cap = StrokeCap.Round
-                            )
-                        }
-                    }
-                }
-            }
-    )
-}
-
-@Composable
-private fun AudioOutputDeviceGlyph(accentColor: Color) {
-    Box(
-        modifier = Modifier
-            .size(28.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF1C1C1E))
-            .drawWithCache {
-                val w = size.width
-                val h = size.height
-                val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
-                onDrawBehind {
-                    drawCircle(
-                        color = accentColor,
-                        radius = w * 0.14f,
-                        center = Offset(w * 0.5f, h * 0.5f)
-                    )
-                    drawArc(
-                        color = accentColor.copy(alpha = 0.75f),
-                        startAngle = -45f,
-                        sweepAngle = 90f,
-                        useCenter = false,
-                        topLeft = Offset(w * 0.22f, h * 0.22f),
-                        size = Size(w * 0.56f, h * 0.56f),
-                        style = stroke
-                    )
-                    drawArc(
-                        color = accentColor.copy(alpha = 0.75f),
-                        startAngle = 135f,
-                        sweepAngle = 90f,
-                        useCenter = false,
-                        topLeft = Offset(w * 0.22f, h * 0.22f),
-                        size = Size(w * 0.56f, h * 0.56f),
-                        style = stroke
-                    )
-                }
-            }
-    )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        ObsidianSymbolGlyph(
+            symbol = symbol,
+            tint = if (isPrimary) ObsidianColors.Surface else ObsidianColors.OnSurface,
+            size = if (isPrimary) 20.dp else 18.dp
+        )
+    }
 }
 
 // =============================================================================
-// 2. GENİŞLEMİŞ NAVİGASYON KARTI (Solda Büyük Dönüş Oku, Mesafe, Cadde, ETA Rozeti)
+// 2. TURN-BY-TURN NAVIGATION CARD (Stitch Section B.2)
 // =============================================================================
 @Composable
-private fun ExpandedNavigationCard(
+internal fun ExpandedNavigationCard(
     navigation: IslandPayload.Navigation,
     orchestrator: IslandEventOrchestrator
 ) {
@@ -460,81 +459,151 @@ private fun ExpandedNavigationCard(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Üst/Orta Bölüm: Solda 56.dp Büyük Dönüş Oku + Sağda Manevra Mesafesi ve Cadde
+        // Üst Satır: 42.dp Dönüş Kutusu + Mesafe & Cadde + Sağ Üst Pusula Rozeti
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            IslandPayloadBadgeIcon(
-                payload = navigation,
-                size = 56.dp
-            )
-
-            Column(
+            Row(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = navigation.maneuverDistance,
-                    color = ObsidianColors.TextPrimary,
-                    style = ObsidianTypography.HeadlineLgTabular,
-                    maxLines = 1
-                )
-                Text(
-                    text = navigation.instruction,
-                    color = ObsidianColors.TextSecondary,
-                    style = ObsidianTypography.BodyMd,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(ObsidianRadius.ShapeDefault)
+                        .background(ObsidianColors.SurfaceContainerLow)
+                        .border(
+                            width = 1.dp,
+                            color = ObsidianColors.PrimaryContainer.copy(alpha = 0.32f),
+                            shape = ObsidianRadius.ShapeDefault
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (navigation.turnIcon != null) {
+                        IslandPayloadBadgeIcon(payload = navigation, size = 28.dp)
+                    } else {
+                        ObsidianSymbolGlyph(
+                            symbol = ObsidianSymbol.TURN_RIGHT,
+                            tint = ObsidianColors.PrimaryContainer,
+                            size = 24.dp
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = navigation.maneuverDistance,
+                        color = ObsidianColors.OnSurface,
+                        style = ObsidianTypography.HeadlineMdTabular,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = navigation.instruction,
+                        color = ObsidianColors.OnSurfaceVariant,
+                        style = ObsidianTypography.BodyMd,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Sağ Üst: Küçültme / Pusula İkonu
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(ObsidianColors.SurfaceContainerLow)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { orchestrator.collapseToCompact() })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.NAVIGATION,
+                    tint = ObsidianColors.OnSurfaceVariant,
+                    size = 15.dp
                 )
             }
         }
 
-        // Alt Satır: ETA Rozeti ve Küçültme / Kapatma Aksiyonları
+        // Alt Satır: Telemetry Chip Strip ("14 dk", "8,4 km", "19:45 ETA") + Kapat Butonu
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // ETA Rozeti
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(navigation.accentColor.copy(alpha = 0.18f))
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = navigation.etaText?.let { "Varış • $it" } ?: "Canlı Rota Aktif",
-                    color = navigation.accentColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
+                TelemetryChipPill(
+                    text = navigation.etaText ?: "14 dk",
+                    textColor = ObsidianColors.PrimaryContainer
+                )
+                TelemetryChipPill(
+                    text = "8,4 km",
+                    textColor = ObsidianColors.OnSurfaceVariant
+                )
+                TelemetryChipPill(
+                    text = "19:45 ETA",
+                    textColor = ObsidianColors.OnSurface
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallActionPill(
-                    label = "Küçült",
-                    color = Color(0xFF2C2C2E),
-                    textColor = Color.White,
-                    onClick = { orchestrator.collapseToCompact() }
-                )
-                SmallActionPill(
-                    label = "Bitir",
-                    color = Color(0xFF3A1D1E),
-                    textColor = Color(0xFFFF453A),
-                    onClick = { orchestrator.updateNavigation(null) }
+            // Sağ Alt: Rotayı Bitir (Close) Kırmızı Dairesel Buton
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(ObsidianColors.ErrorContainer)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { orchestrator.updateNavigation(null) })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.CLOSE,
+                    tint = ObsidianColors.OnErrorContainer,
+                    size = 14.dp
                 )
             }
         }
     }
 }
 
+@Composable
+internal fun TelemetryChipPill(
+    text: String,
+    textColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(ObsidianRadius.ShapeFullCapsule)
+            .background(ObsidianColors.SurfaceContainerLow)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = textColor,
+            style = ObsidianTypography.LabelSmTabular,
+            maxLines = 1
+        )
+    }
+}
+
 // =============================================================================
-// 3. GENİŞLEMİŞ GELEN ARAMA KARTI (Solda Avatar/İsim, Sağda Yeşil Kabul & Kırmızı Reddet)
+// 3. INCOMING CALL & ACTIVE VOIP CARD (Stitch Section B.4)
 // =============================================================================
 @Composable
-private fun ExpandedIncomingCallCard(
+internal fun ExpandedIncomingCallCard(
     call: IslandPayload.IncomingCall,
     orchestrator: IslandEventOrchestrator
 ) {
@@ -550,18 +619,17 @@ private fun ExpandedIncomingCallCard(
         ) {
             Text(
                 text = "${call.appName} • Gelen Arama",
-                color = Color(0xFF8E8E93),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
+                color = ObsidianColors.OnSurfaceVariant,
+                style = ObsidianTypography.LabelMd
             )
             DynamicColorAudioWaveform(
-                accentColor = call.accentColor,
+                accentColor = ObsidianColors.PrimaryContainer,
                 isPlaying = true,
-                modifier = Modifier.size(width = 24.dp, height = 14.dp)
+                modifier = Modifier.size(width = 22.dp, height = 14.dp)
             )
         }
 
-        // Ana Satır: Solda Avatar ve Arayan İsmi, Sağda Kırmızı (Reddet) ve Yeşil (Kabul) Yuvarlak Butonlar
+        // Ana Satır: Solda #00F5A0 Halka Avatar & Arayan Bilgisi, Sağda Mute / End / Accept
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -572,61 +640,77 @@ private fun ExpandedIncomingCallCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Avatar
+                // #00F5A0 Halka Konturlu Avatar
                 Box(
                     modifier = Modifier
-                        .size(50.dp)
+                        .size(46.dp)
                         .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(Color(0xFF30D158), Color(0xFF0A84FF))
-                            )
-                        ),
+                        .border(2.dp, ObsidianColors.PrimaryContainer, CircleShape)
+                        .background(ObsidianColors.SurfaceContainerLow),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = call.callerName.firstOrNull()?.uppercase() ?: "?",
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    if (call.avatar != null) {
+                        IslandPayloadBadgeIcon(payload = call, size = 42.dp)
+                    } else {
+                        Text(
+                            text = call.callerName.firstOrNull()?.uppercase() ?: "?",
+                            color = ObsidianColors.PrimaryContainer,
+                            style = ObsidianTypography.HeadlineMd
+                        )
+                    }
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = call.callerName,
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
+                        color = ObsidianColors.OnSurface,
+                        style = ObsidianTypography.HeadlineSm,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Mobil • HD Ses",
-                        color = Color(0xFFAEAEB2),
-                        fontSize = 12.sp
+                        text = "${call.appName} Audio • 01:24",
+                        color = ObsidianColors.PrimaryContainer,
+                        style = ObsidianTypography.LabelSmTabular,
+                        maxLines = 1
                     )
                 }
             }
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            // Sağda Kırmızı (Reddet - AccentCoral) ve Yeşil (Kabul - AccentEmerald) Yuvarlak Aksiyon Butonları
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                // Kırmızı Reddet Butonu
+            // Sağda Mute + Kırmızı Reddet + Yeşil Kabul Yuvarlak Aksiyon Butonları
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Mute / Küçült
                 CallCircleActionButton(
-                    backgroundColor = ObsidianColors.AccentCoral,
-                    isAccept = false,
+                    backgroundColor = ObsidianColors.SurfaceContainerLow,
+                    iconTint = ObsidianColors.OnSurface,
+                    symbol = ObsidianSymbol.MIC_OFF,
+                    size = 36.dp,
+                    onClick = { orchestrator.collapseToCompact() }
+                )
+
+                // Kırmızı Reddet (End Call)
+                CallCircleActionButton(
+                    backgroundColor = ObsidianColors.ErrorContainer,
+                    iconTint = ObsidianColors.OnErrorContainer,
+                    symbol = ObsidianSymbol.CALL_END,
+                    size = 40.dp,
                     onClick = {
                         runCatching { call.declineIntent?.send() }
                         orchestrator.updateCall(null)
                     }
                 )
 
-                // Yeşil Kabul Butonu
+                // Yeşil Kabul (Answer Call)
                 CallCircleActionButton(
-                    backgroundColor = ObsidianColors.AccentEmerald,
-                    isAccept = true,
+                    backgroundColor = ObsidianColors.PrimaryContainer,
+                    iconTint = ObsidianColors.OnPrimaryContainer,
+                    symbol = ObsidianSymbol.CALL,
+                    size = 40.dp,
                     onClick = {
                         runCatching { call.acceptIntent?.send() }
                         orchestrator.collapseToCompact()
@@ -643,13 +727,13 @@ private fun ExpandedIncomingCallCard(
         ) {
             Text(
                 text = "Kapsüle küçültmek için dışarı dokunun",
-                color = Color(0xFF636366),
-                fontSize = 11.sp
+                color = ObsidianColors.Outline,
+                style = ObsidianTypography.LabelSm
             )
             SmallActionPill(
                 label = "Sessize Al",
-                color = Color(0xFF1C1C1E),
-                textColor = Color(0xFFAEAEB2),
+                color = ObsidianColors.SurfaceContainerLow,
+                textColor = ObsidianColors.OnSurfaceVariant,
                 onClick = { orchestrator.collapseToCompact() }
             )
         }
@@ -659,67 +743,48 @@ private fun ExpandedIncomingCallCard(
 @Composable
 private fun CallCircleActionButton(
     backgroundColor: Color,
-    isAccept: Boolean,
+    iconTint: Color,
+    symbol: ObsidianSymbol,
+    size: androidx.compose.ui.unit.Dp,
     onClick: () -> Unit
 ) {
     Box(
         modifier = Modifier
-            .size(46.dp)
+            .size(size)
             .clip(CircleShape)
             .background(backgroundColor)
-            .pointerInput(isAccept) {
+            .pointerInput(symbol) {
                 detectTapGestures(onTap = { onClick() })
-            }
-            .drawWithCache {
-                val w = size.width
-                val h = size.height
-                val stroke = Stroke(
-                    width = 2.6.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-                val path = Path().apply {
-                    if (isAccept) {
-                        // Onay / Yukarı Ahize Simgesi
-                        moveTo(w * 0.28f, h * 0.52f)
-                        lineTo(w * 0.44f, h * 0.66f)
-                        lineTo(w * 0.72f, h * 0.36f)
-                    } else {
-                        // Reddet / Kapat Simgesi
-                        moveTo(w * 0.32f, h * 0.32f)
-                        lineTo(w * 0.68f, h * 0.68f)
-                        moveTo(w * 0.68f, h * 0.32f)
-                        lineTo(w * 0.32f, h * 0.68f)
-                    }
-                }
-                onDrawBehind {
-                    drawPath(
-                        path = path,
-                        color = Color.White,
-                        style = stroke
-                    )
-                }
-            }
-    )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        ObsidianSymbolGlyph(
+            symbol = symbol,
+            tint = iconTint,
+            size = 18.dp
+        )
+    }
 }
 
 // =============================================================================
-// 4. GENİŞLEMİŞ TESLİMAT KARTI (Çok Segmentli İlerleme Çubuğu ve Sipariş Durumu)
+// 4. MULTI-SEGMENT DELIVERY TRACKER (Stitch Section B.3)
 // =============================================================================
 @Composable
-private fun ExpandedDeliveryCard(
+internal fun ExpandedDeliveryCard(
     delivery: IslandPayload.Delivery,
     orchestrator: IslandEventOrchestrator
 ) {
-    val stages = remember { listOf("Alındı", "Hazırlanıyor", "Yolda", "Kapıda") }
     val clampedProgress = delivery.progressFraction.coerceIn(0f, 1f)
-    val activeStageIndex = (clampedProgress * (stages.size - 1)).toInt().coerceIn(0, stages.size - 1)
 
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { orchestrator.collapseToCompact() })
+            },
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Üst Satır: İkon, Başlık ve Tahmini Varış Rozeti
+        // Üst Satır: Kurye İkonu + Başlık/Durum + Sağda Canlı Noktalı ETA Rozeti
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -730,127 +795,155 @@ private fun ExpandedDeliveryCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                IslandPayloadBadgeIcon(
-                    payload = delivery,
-                    size = 40.dp
-                )
-                Column {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.SurfaceContainerLow),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (delivery.trackerIcon != null || delivery.appIcon != null) {
+                        IslandPayloadBadgeIcon(payload = delivery, size = 24.dp)
+                    } else {
+                        ObsidianSymbolGlyph(
+                            symbol = ObsidianSymbol.TWO_WHEELER,
+                            tint = ObsidianColors.PrimaryContainer,
+                            size = 18.dp
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = delivery.title,
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
+                        color = ObsidianColors.OnSurface,
+                        style = ObsidianTypography.HeadlineSm,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = delivery.statusText,
-                        color = Color(0xFFAEAEB2),
-                        fontSize = 12.sp,
+                        color = ObsidianColors.OnSurfaceVariant,
+                        style = ObsidianTypography.BodySm,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            Box(
+            // Sağ Üst: Canlı Noktalı ETA Rozeti ("12 dk")
+            Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(delivery.accentColor.copy(alpha = 0.22f))
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                    .clip(ObsidianRadius.ShapeFullCapsule)
+                    .background(ObsidianColors.SurfaceContainerLow)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.PrimaryContainer)
+                )
                 Text(
                     text = delivery.shortEtaText,
-                    color = delivery.accentColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.ExtraBold
+                    color = ObsidianColors.PrimaryContainer,
+                    style = ObsidianTypography.LabelSmTabular
                 )
             }
         }
 
-        // Orta Satır: 4 Segmentli İlerleme Çubuğu (Android 15/16 ProgressStyle Uyumlu)
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Spacer(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(8.dp)
-                    .drawWithCache {
-                        val segmentCount = 4
-                        val gapPx = 6.dp.toPx()
-                        val totalGaps = gapPx * (segmentCount - 1)
-                        val segWidth = (size.width - totalGaps) / segmentCount
-                        val corner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
-                        val inactiveColor = Color(0xFF2C2C30)
+        // Orta Satır: 4 Segmentli İlerleme Çubuğu (Stitch Section B.3)
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .drawWithCache {
+                    val segmentCount = 4
+                    val gapPx = 6.dp.toPx()
+                    val totalGaps = gapPx * (segmentCount - 1)
+                    val segWidth = (size.width - totalGaps) / segmentCount
+                    val corner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
+                    val inactiveColor = ObsidianColors.SurfaceContainerHighest
+                    val activeColor = ObsidianColors.PrimaryContainer
 
-                        onDrawBehind {
-                            for (i in 0 until segmentCount) {
-                                val startX = i * (segWidth + gapPx)
-                                // Zemin segmenti
+                    onDrawBehind {
+                        for (i in 0 until segmentCount) {
+                            val startX = i * (segWidth + gapPx)
+                            drawRoundRect(
+                                color = inactiveColor,
+                                topLeft = Offset(startX, 0f),
+                                size = Size(segWidth, size.height),
+                                cornerRadius = corner
+                            )
+
+                            val segStartFraction = i / segmentCount.toFloat()
+                            val segEndFraction = (i + 1) / segmentCount.toFloat()
+                            val segFill = ((clampedProgress - segStartFraction) / (segEndFraction - segStartFraction))
+                                .coerceIn(0f, 1f)
+
+                            if (segFill > 0f) {
                                 drawRoundRect(
-                                    color = inactiveColor,
+                                    color = activeColor,
                                     topLeft = Offset(startX, 0f),
-                                    size = Size(segWidth, size.height),
+                                    size = Size(segWidth * segFill, size.height),
                                     cornerRadius = corner
                                 )
-
-                                // Segment içi doluluk oranı
-                                val segStartFraction = i / segmentCount.toFloat()
-                                val segEndFraction = (i + 1) / segmentCount.toFloat()
-                                val segFill = ((clampedProgress - segStartFraction) / (segEndFraction - segStartFraction))
-                                    .coerceIn(0f, 1f)
-
-                                if (segFill > 0f) {
-                                    drawRoundRect(
-                                        color = delivery.accentColor,
-                                        topLeft = Offset(startX, 0f),
-                                        size = Size(segWidth * segFill, size.height),
-                                        cornerRadius = corner
-                                    )
-                                }
                             }
                         }
                     }
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                stages.forEachIndexed { idx, label ->
-                    Text(
-                        text = label,
-                        color = if (idx <= activeStageIndex) Color.White else Color(0xFF636366),
-                        fontSize = 10.sp,
-                        fontWeight = if (idx == activeStageIndex) FontWeight.Bold else FontWeight.Normal
-                    )
                 }
-            }
-        }
+        )
 
-        // Alt Satır
+        // Alt Satır: Mesafe Bilgisi & Kurye Etiketi
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            SmallActionPill(
-                label = "Küçült",
-                color = Color(0xFF2C2C2E),
-                textColor = Color.White,
-                onClick = { orchestrator.collapseToCompact() }
+            Text(
+                text = "Teslimat adresinize 400m mesafede",
+                color = ObsidianColors.OnSurfaceVariant,
+                style = ObsidianTypography.BodySm,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Kurye: Ali V.",
+                color = ObsidianColors.Outline,
+                style = ObsidianTypography.LabelSmTabular
             )
         }
     }
 }
 
 // =============================================================================
-// 5. DİĞER PAYLOAD KARTLARI (Timer, TransientSystemAlert, NotchShelf)
+// 5. LIVE TIMER & MEETING RADAR (Stitch Section C.4)
 // =============================================================================
 @Composable
-private fun ExpandedTimerCard(
+internal fun ExpandedTimerCard(
     timer: IslandPayload.Timer,
     orchestrator: IslandEventOrchestrator
 ) {
+    val decisecondState = remember(timer.targetEpochMillis, timer.isPaused) {
+        mutableLongStateOf(computeTimerDeciseconds(timer))
+    }
+
+    LaunchedEffect(timer.targetEpochMillis, timer.isPaused, timer.isCountDown) {
+        if (timer.isPaused) return@LaunchedEffect
+        while (isActive) {
+            decisecondState.longValue = computeTimerDeciseconds(timer)
+            delay(100L)
+        }
+    }
+
+    val totalDecis = decisecondState.longValue
+    val totalSecs = totalDecis / 10L
+    val decis = totalDecis % 10L
+    val mins = totalSecs / 60L
+    val secs = totalSecs % 60L
+
     Row(
         modifier = Modifier.fillMaxSize(),
         verticalAlignment = Alignment.CenterVertically,
@@ -858,44 +951,112 @@ private fun ExpandedTimerCard(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            IslandPayloadBadgeIcon(payload = timer, size = 48.dp)
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "Zamanlayıcı",
-                    color = Color(0xFFAEAEB2),
-                    fontSize = 13.sp
+                    text = "%02d:%02d.%d".format(mins, secs, decis),
+                    color = ObsidianColors.TertiaryFixedDim,
+                    style = ObsidianTypography.HeadlineLgTabular
                 )
                 Text(
-                    text = timer.label,
-                    color = timer.accentColor,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontFamily = FontFamily.Monospace
+                    text = timer.label.ifBlank { "Pomodoro Odak" },
+                    color = ObsidianColors.OnSurfaceVariant,
+                    style = ObsidianTypography.LabelSm
                 )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.SurfaceContainerLow)
+                        .pointerInput(timer.isPaused) {
+                            detectTapGestures(
+                                onTap = {
+                                    orchestrator.updateTimer(timer.copy(isPaused = !timer.isPaused))
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = if (timer.isPaused) ObsidianSymbol.PLAY else ObsidianSymbol.PAUSE,
+                        tint = ObsidianColors.OnSurface,
+                        size = 14.dp
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.SurfaceContainerLow)
+                        .pointerInput(Unit) {
+                            detectTapGestures(onTap = { orchestrator.updateTimer(null) })
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.REPLAY,
+                        tint = ObsidianColors.OnSurface,
+                        size = 14.dp
+                    )
+                }
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SmallActionPill(
-                label = "Küçült",
-                color = Color(0xFF2C2C2E),
-                textColor = Color.White,
-                onClick = { orchestrator.collapseToCompact() }
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "5 dk sonra",
+                color = ObsidianColors.OnSurfaceVariant,
+                style = ObsidianTypography.LabelSmTabular
             )
-            SmallActionPill(
-                label = "Kapat",
-                color = Color(0xFF3A1D1E),
-                textColor = Color(0xFFFF453A),
-                onClick = { orchestrator.updateTimer(null) }
-            )
+            Row(
+                modifier = Modifier
+                    .clip(ObsidianRadius.ShapeFullCapsule)
+                    .background(ObsidianColors.PrimaryContainer)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { orchestrator.collapseToCompact() })
+                    }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.VIDEOCAM,
+                    tint = ObsidianColors.OnPrimaryContainer,
+                    size = 14.dp
+                )
+                Text(
+                    text = "Meet'e Katıl",
+                    color = ObsidianColors.OnPrimaryContainer,
+                    style = ObsidianTypography.LabelSmTabular
+                )
+            }
         }
     }
 }
 
+private fun computeTimerDeciseconds(timer: IslandPayload.Timer): Long {
+    val now = System.currentTimeMillis()
+    val diffMs = if (timer.isCountDown) {
+        (timer.targetEpochMillis - now).coerceAtLeast(0L)
+    } else {
+        (now - timer.targetEpochMillis).coerceAtLeast(0L)
+    }
+    return diffMs / 100L
+}
+
+// =============================================================================
+// 6. STEPPED FLASHLIGHT (TORCH) & TRANSIENT ALERTS (Stitch Section C.2 & D)
+// =============================================================================
 @Composable
-private fun ExpandedTransientAlertCard(
+internal fun ExpandedTransientAlertCard(
     alert: IslandPayload.TransientSystemAlert,
     orchestrator: IslandEventOrchestrator
 ) {
@@ -906,58 +1067,92 @@ private fun ExpandedTransientAlertCard(
         val dragFractionState = remember(torchState.strengthFraction) {
             mutableFloatStateOf(torchState.strengthFraction.coerceIn(0f, 1f))
         }
+        val pct = (dragFractionState.floatValue * 100f).roundToInt()
 
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
+            // Üst Satır: Fener İkonu + Fener Gücü (%70 Parlaklık) + 7-Bar Segmented Level Steps + Power Toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    IslandPayloadBadgeIcon(payload = alert, size = 44.dp)
-                    Column {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(ObsidianColors.TertiaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ObsidianSymbolGlyph(
+                            symbol = ObsidianSymbol.FLASHLIGHT_ON,
+                            tint = ObsidianColors.OnTertiaryContainer,
+                            size = 20.dp
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Kademeli El Feneri",
-                            color = Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
+                            text = "Fener Gücü",
+                            color = ObsidianColors.OnSurface,
+                            style = ObsidianTypography.LabelMd
                         )
                         Text(
-                            text = if (torchState.isEnabled) {
-                                "Seviye ${torchState.currentLevel} / ${torchState.maxLevel.coerceAtLeast(5)}"
-                            } else {
-                                "Kapalı"
-                            },
-                            color = Color(0xFFAEAEB2),
-                            fontSize = 12.sp
+                            text = if (torchState.isEnabled) "%$pct Parlaklık" else "Kapalı",
+                            color = ObsidianColors.TertiaryFixedDim,
+                            style = ObsidianTypography.LabelSmTabular
                         )
                     }
                 }
 
-                SmallActionPill(
-                    label = if (torchState.isEnabled) "Kapat" else "Aç",
-                    color = if (torchState.isEnabled) Color(0xFF3A1D1E) else Color(0xFF2C2C2E),
-                    textColor = if (torchState.isEnabled) Color(0xFFFF453A) else alert.accentColor,
-                    onClick = {
-                        IslandServiceBridge.dispatchTorchEnabled(
-                            enabled = !torchState.isEnabled,
-                            showIslandAlert = false
-                        )
+                // Stitch Section C.2: 7-Bar Segmented Level Steps (0 Recomposition Draw + Drag)
+                SteppedTorchBarsControl(
+                    fraction = dragFractionState.floatValue,
+                    onFractionChange = { newFrac ->
+                        dragFractionState.floatValue = newFrac
+                        IslandServiceBridge.dispatchTorchStrengthFraction(newFrac)
                     }
                 )
+
+                // Power Toggle Button
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.SurfaceContainerLow)
+                        .pointerInput(torchState.isEnabled) {
+                            detectTapGestures(
+                                onTap = {
+                                    val next = !torchState.isEnabled
+                                    dragFractionState.floatValue = if (next) 0.7f else 0f
+                                    IslandServiceBridge.dispatchTorchEnabled(
+                                        enabled = next,
+                                        showIslandAlert = false
+                                    )
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.POWER_SETTINGS_NEW,
+                        tint = if (torchState.isEnabled) ObsidianColors.TertiaryContainer else ObsidianColors.OnSurfaceVariant,
+                        size = 18.dp
+                    )
+                }
             }
 
-            // Faz-Atlamalı (0 Recomposition) Kademeli El Feneri Güç Kaydırıcısı
+            // Orta Satır: Hassas Kaydırma Rayı (Continuous Scrubber Rail)
             Spacer(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(26.dp)
+                    .height(18.dp)
                     .pointerInput(Unit) {
                         detectTapGestures { offset ->
                             val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
@@ -975,17 +1170,15 @@ private fun ExpandedTransientAlertCard(
                     }
                     .drawWithCache {
                         val corner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
-                        val trackColor = Color(0xFF242428)
+                        val trackColor = ObsidianColors.SurfaceContainerLow
+                        val activeColor = ObsidianColors.TertiaryContainer
                         onDrawBehind {
                             val fraction = dragFractionState.floatValue
-                            drawRoundRect(
-                                color = trackColor,
-                                cornerRadius = corner
-                            )
+                            drawRoundRect(color = trackColor, cornerRadius = corner)
                             val fillW = (size.width * fraction).coerceIn(0f, size.width)
                             if (fillW > 0f) {
                                 drawRoundRect(
-                                    color = alert.accentColor,
+                                    color = activeColor,
                                     size = Size(fillW, size.height),
                                     cornerRadius = corner
                                 )
@@ -994,20 +1187,21 @@ private fun ExpandedTransientAlertCard(
                     }
             )
 
+            // Alt Satır
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Parlaklığı ayarlamak için çubuğu kaydırın",
-                    color = Color(0xFF636366),
-                    fontSize = 11.sp
+                    text = "Kademeli HAL parlaklık kontrolü (API 33+)",
+                    color = ObsidianColors.Outline,
+                    style = ObsidianTypography.LabelSm
                 )
                 SmallActionPill(
                     label = "Küçült",
-                    color = Color(0xFF2C2C2E),
-                    textColor = Color.White,
+                    color = ObsidianColors.SurfaceContainerLow,
+                    textColor = ObsidianColors.OnSurface,
                     onClick = { orchestrator.collapseToCompact() }
                 )
             }
@@ -1015,6 +1209,7 @@ private fun ExpandedTransientAlertCard(
         return
     }
 
+    // Diğer Transient Sistem Uyarıları (OTP, Turbo Şarj, Buds Pro, Sessiz Mod, NFC)
     Row(
         modifier = Modifier.fillMaxSize(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1022,43 +1217,104 @@ private fun ExpandedTransientAlertCard(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.weight(1f)
         ) {
-            IslandPayloadBadgeIcon(payload = alert, size = 50.dp)
+            IslandPayloadBadgeIcon(payload = alert, size = 46.dp)
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     text = alert.title,
-                    color = Color.White,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold
+                    color = ObsidianColors.OnSurface,
+                    style = ObsidianTypography.HeadlineSm,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = alert.subtitle,
-                    color = Color(0xFFAEAEB2),
-                    fontSize = 13.sp
+                    color = ObsidianColors.OnSurfaceVariant,
+                    style = ObsidianTypography.BodySm,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
 
+        Spacer(modifier = Modifier.width(8.dp))
+
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(alert.accentColor.copy(alpha = 0.2f))
+                .clip(ObsidianRadius.ShapeFullCapsule)
+                .background(ObsidianColors.SurfaceContainerLow)
+                .border(1.dp, alert.accentColor.copy(alpha = 0.35f), ObsidianRadius.ShapeFullCapsule)
                 .pointerInput(Unit) { detectTapGestures(onTap = { orchestrator.collapseToCompact() }) }
                 .padding(horizontal = 14.dp, vertical = 8.dp)
         ) {
             Text(
                 text = alert.badgeText,
                 color = alert.accentColor,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.ExtraBold
+                style = ObsidianTypography.LabelLgTabular
             )
         }
     }
 }
 
+/**
+ * Stitch Section C.2: 7 kademeli yükselen çubuklu (Segmented Level Steps) fener göstergesi.
+ * hem dokunma hem yatay sürükleme ile 0 Recomposition üzerinde çalışır.
+ */
 @Composable
-private fun ExpandedNotchShelfCard(
+internal fun SteppedTorchBarsControl(
+    fraction: Float,
+    onFractionChange: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Spacer(
+        modifier = modifier
+            .size(width = 66.dp, height = 26.dp)
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                    onFractionChange(frac)
+                }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                    onFractionChange(frac)
+                }
+            }
+            .drawWithCache {
+                val barCount = 7
+                val barWidth = 6.dp.toPx()
+                val gap = (size.width - barWidth * barCount) / (barCount - 1).coerceAtLeast(1)
+                val corner = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
+                val heightFactors = floatArrayOf(0.34f, 0.48f, 0.62f, 0.76f, 0.96f, 0.68f, 0.42f)
+
+                onDrawBehind {
+                    val activeBars = (fraction * barCount).roundToInt().coerceIn(0, barCount)
+                    for (i in 0 until barCount) {
+                        val barH = size.height * heightFactors[i]
+                        val topY = size.height - barH
+                        val leftX = i * (barWidth + gap)
+                        val isLit = i < activeBars
+                        drawRoundRect(
+                            color = if (isLit) ObsidianColors.TertiaryContainer else ObsidianColors.SurfaceVariant,
+                            topLeft = Offset(leftX, topY),
+                            size = Size(barWidth, barH),
+                            cornerRadius = corner
+                        )
+                    }
+                }
+            }
+    )
+}
+
+// =============================================================================
+// 7. NOTCH SHELF — EPHEMERAL DRAG & DROP BASKET (Stitch Section C.1)
+// =============================================================================
+@Composable
+internal fun ExpandedNotchShelfCard(
     shelf: IslandPayload.NotchShelf,
     orchestrator: IslandEventOrchestrator
 ) {
@@ -1069,6 +1325,7 @@ private fun ExpandedNotchShelfCard(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
+        // Üst Başlık: NOTCH SHELF • GLOBAL DROP ZONE + Aktif Öğe Sayısı
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1076,60 +1333,47 @@ private fun ExpandedNotchShelfCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                IslandPayloadBadgeIcon(payload = shelf, size = 38.dp)
-                Column {
-                    Text(
-                        text = if (shelf.isDragOverActive) {
-                            "Sepete Bırakın"
-                        } else {
-                            "Notch Shelf (${shelf.itemsCount} Öğe)"
-                        },
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = shelf.latestLabel,
-                        color = Color(0xFFAEAEB2),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallActionPill(
-                    label = "Temizle",
-                    color = Color(0xFF3A1D1E),
-                    textColor = Color(0xFFFF453A),
-                    onClick = {
-                        IslandServiceBridge.dispatchClearShelf()
-                    }
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.DRAG_INDICATOR,
+                    tint = ObsidianColors.SecondaryContainer,
+                    size = 16.dp
                 )
-                SmallActionPill(
-                    label = "Küçült",
-                    color = Color(0xFF2C2C2E),
-                    textColor = Color.White,
-                    onClick = { orchestrator.collapseToCompact() }
+                Text(
+                    text = if (shelf.isDragOverActive) {
+                        "SEPETE BIRAKIN • DROP ZONE"
+                    } else {
+                        "NOTCH SHELF • GLOBAL DROP ZONE"
+                    },
+                    color = ObsidianColors.OnSurface,
+                    style = ObsidianTypography.LabelMd
                 )
             }
+
+            Text(
+                text = "${shelf.itemsCount.coerceAtLeast(items.size)} Aktif Öğe",
+                color = ObsidianColors.SecondaryContainer,
+                style = ObsidianTypography.LabelSmTabular
+            )
         }
 
-        // Sepet Öğeleri (Uzun basarak Global Drag OUT başlatılabilir)
-        if (items.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                items.take(3).forEach { item ->
+        // Orta Satır: 3 Sütunlu Drag & Drop Bento Yuvaları (Stitch Section C.1)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (items.isNotEmpty()) {
+                items.take(2).forEach { item ->
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF1C1C20))
+                            .fillMaxHeight()
+                            .clip(ObsidianRadius.ShapeArtwork14)
+                            .background(ObsidianColors.SurfaceContainerLow)
+                            .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeArtwork14)
                             .pointerInput(item.id) {
                                 detectTapGestures(
                                     onLongPress = {
@@ -1137,30 +1381,173 @@ private fun ExpandedNotchShelfCard(
                                     }
                                 )
                             }
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .padding(8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = item.label,
+                                color = ObsidianColors.OnSurfaceVariant,
+                                style = ObsidianTypography.LabelSmTabular,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                ObsidianSymbolGlyph(
+                                    symbol = ObsidianSymbol.CONTENT_COPY,
+                                    tint = ObsidianColors.PrimaryContainer,
+                                    size = 11.dp
+                                )
+                                Text(
+                                    text = if (item.mimeType.startsWith("image/")) "IMG" else "Metin",
+                                    color = ObsidianColors.PrimaryContainer,
+                                    style = ObsidianTypography.LabelSm
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Simülasyon / Varsayılan Bento Slot 1: IMG
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(ObsidianRadius.ShapeArtwork14)
+                        .background(
+                            Brush.linearGradient(
+                                colors = listOf(
+                                    ObsidianColors.SurfaceContainerHigh,
+                                    ObsidianColors.SurfaceContainerLow
+                                )
+                            )
+                        )
+                        .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeArtwork14)
+                        .padding(6.dp)
+                ) {
+                    Text(
+                        text = "render_04.png",
+                        color = ObsidianColors.OnSurfaceVariant,
+                        style = ObsidianTypography.LabelSmTabular,
+                        maxLines = 1
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .clip(ObsidianRadius.ShapeSm)
+                            .background(ObsidianColors.VoidBase.copy(alpha = 0.75f))
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            text = item.label,
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = "IMG",
+                            color = ObsidianColors.OnSurface,
+                            style = ObsidianTypography.LabelSmTabular
+                        )
+                    }
+                }
+
+                // Simülasyon / Varsayılan Bento Slot 2: Copied Text Snippet
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(ObsidianRadius.ShapeArtwork14)
+                        .background(ObsidianColors.SurfaceContainerLow)
+                        .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeArtwork14)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "IBAN: TR42...",
+                        color = ObsidianColors.OnSurfaceVariant,
+                        style = ObsidianTypography.LabelSmTabular,
+                        maxLines = 1
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        ObsidianSymbolGlyph(
+                            symbol = ObsidianSymbol.CONTENT_COPY,
+                            tint = ObsidianColors.PrimaryContainer,
+                            size = 11.dp
+                        )
+                        Text(
+                            text = "Metin",
+                            color = ObsidianColors.PrimaryContainer,
+                            style = ObsidianTypography.LabelSm
                         )
                     }
                 }
             }
-        } else {
+
+            // Slot 3: Yapıştır / Temizle Hedefi
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(ObsidianRadius.ShapeArtwork14)
+                    .background(ObsidianColors.SurfaceContainerLow.copy(alpha = 0.65f))
+                    .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeArtwork14)
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { orchestrator.collapseToCompact() },
+                            onLongPress = { IslandServiceBridge.dispatchClearShelf() }
+                        )
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.ADD_CIRCLE,
+                    tint = ObsidianColors.Outline,
+                    size = 16.dp
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Yapıştır",
+                    color = ObsidianColors.Outline,
+                    style = ObsidianTypography.LabelSm
+                )
+            }
+        }
+
+        // Alt Bilgi & Aksiyon Satırı
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                text = "Dış uygulamalara sürüklemek için öğeye basılı tutun",
-                color = Color(0xFF636366),
-                fontSize = 11.sp
+                text = "Dış uygulamaya sürüklemek için basılı tutun",
+                color = ObsidianColors.Outline,
+                style = ObsidianTypography.LabelSm
             )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SmallActionPill(
+                    label = "Temizle",
+                    color = ObsidianColors.ErrorContainer,
+                    textColor = ObsidianColors.OnErrorContainer,
+                    onClick = { IslandServiceBridge.dispatchClearShelf() }
+                )
+                SmallActionPill(
+                    label = "Küçült",
+                    color = ObsidianColors.SurfaceContainerLow,
+                    textColor = ObsidianColors.OnSurface,
+                    onClick = { orchestrator.collapseToCompact() }
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun SmallActionPill(
+internal fun SmallActionPill(
     label: String,
     color: Color,
     textColor: Color,
@@ -1168,18 +1555,17 @@ private fun SmallActionPill(
 ) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(50))
+            .clip(ObsidianRadius.ShapeFullCapsule)
             .background(color)
             .pointerInput(label) {
                 detectTapGestures(onTap = { onClick() })
             }
-            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
         Text(
             text = label,
             color = textColor,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold
+            style = ObsidianTypography.LabelSm
         )
     }
 }

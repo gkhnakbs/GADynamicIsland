@@ -1,11 +1,13 @@
 package com.gkhnakbs.gadynamicisland.core.ui.island.ui
 
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
@@ -13,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
@@ -68,21 +71,25 @@ fun DynamicIslandHost(
         50.dp
     }
 
+    val isExpanding = uiState is IslandUiState.Expanded
+    val morphSpringDamping = if (isExpanding) 0.82f else Spring.DampingRatioNoBouncy
+    val morphSpringStiffness = if (isExpanding) 380f else 430f
+
     // Faz Atlama (Phase-Skipping) için State nesnelerinin .value değerleri
     // Composition içinde DEĞİL, doğrudan Layout ve Draw fazlarında okunur (0 Recomposition).
     val animWidthState = animateDpAsState(
         targetValue = targetWidth,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 380f),
+        animationSpec = spring(dampingRatio = morphSpringDamping, stiffness = morphSpringStiffness),
         label = "island_w"
     )
     val animHeightState = animateDpAsState(
         targetValue = targetHeight,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 380f),
+        animationSpec = spring(dampingRatio = morphSpringDamping, stiffness = morphSpringStiffness),
         label = "island_h"
     )
     val animCornerState = animateDpAsState(
         targetValue = targetCorner,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 400f),
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 420f),
         label = "island_corner"
     )
 
@@ -115,6 +122,7 @@ fun DynamicIslandHost(
         } else {
             val isExpanded = uiState is IslandUiState.Expanded
             Box(
+                contentAlignment = Alignment.TopCenter,
                 modifier = Modifier
                     // 1. Faz Atlama (Phase-Skipping): Boyutlandırma yalnızca Layout fazında çalışır
                     .layout { measurable, constraints ->
@@ -134,49 +142,36 @@ fun DynamicIslandHost(
                     // 3. Faz Atlama (Phase-Skipping): OLED #000000 zemin ve 1dp iç kontur Draw fazında çizilir
                     .drawWithCache {
                         val strokeWidthPx = 1.dp.toPx()
+                        val halfStrokePx = strokeWidthPx * 0.5f
                         val borderBrush = if (isExpanded) {
                             ObsidianColors.ExpandedRimBorderBrush
                         } else {
                             ObsidianColors.SubtleSurfaceBorderBrush
                         }
-                        val outerPath = Path()
-                        val borderPath = Path()
-                        var cachedW = -1f
-                        var cachedH = -1f
-                        var cachedCorner = -1f
 
                         onDrawWithContent {
-                            val cornerPx = animCornerState.value.toPx()
-                            if (size.width != cachedW || size.height != cachedH || cornerPx != cachedCorner) {
-                                cachedW = size.width
-                                cachedH = size.height
-                                cachedCorner = cornerPx
-                                populateSquirclePath(
-                                    path = outerPath,
-                                    width = size.width,
-                                    height = size.height,
-                                    cornerRadius = cornerPx
-                                )
-                                populateSquirclePath(
-                                    path = borderPath,
-                                    width = (size.width - strokeWidthPx).coerceAtLeast(0f),
-                                    height = (size.height - strokeWidthPx).coerceAtLeast(0f),
-                                    cornerRadius = (cornerPx - strokeWidthPx * 0.5f).coerceAtLeast(0f),
-                                    offsetX = strokeWidthPx * 0.5f,
-                                    offsetY = strokeWidthPx * 0.5f
-                                )
-                            }
+                            val maxRadius = min(size.width, size.height) * 0.5f
+                            val r = animCornerState.value.toPx().coerceIn(0f, maxRadius)
+                            val outerCorner = CornerRadius(r, r)
 
                             // Tam siyah OLED kamera maskeleme zemini (#000000 VoidBase)
-                            drawPath(path = outerPath, color = ObsidianColors.VoidBase)
+                            drawRoundRect(
+                                color = ObsidianColors.VoidBase,
+                                cornerRadius = outerCorner
+                            )
 
                             // İçerik
                             drawContent()
 
                             // 1dp derinlik konturu (#2A2A2E -> #121214)
-                            drawPath(
-                                path = borderPath,
+                            val borderW = (size.width - strokeWidthPx).coerceAtLeast(0f)
+                            val borderH = (size.height - strokeWidthPx).coerceAtLeast(0f)
+                            val borderR = (r - halfStrokePx).coerceAtLeast(0f)
+                            drawRoundRect(
                                 brush = borderBrush,
+                                topLeft = Offset(halfStrokePx, halfStrokePx),
+                                size = Size(borderW, borderH),
+                                cornerRadius = CornerRadius(borderR, borderR),
                                 style = Stroke(width = strokeWidthPx)
                             )
                         }
@@ -187,7 +182,7 @@ fun DynamicIslandHost(
                                 when (val s = currentUiState) {
                                     is IslandUiState.Compact -> orchestrator.expandPayload(s.payload.id)
                                     is IslandUiState.Split -> orchestrator.expandPayload(s.primary.id)
-                                    is IslandUiState.Expanded -> Unit
+                                    is IslandUiState.Expanded -> orchestrator.collapseToCompact()
                                     IslandUiState.Hidden -> Unit
                                 }
                             },
@@ -200,30 +195,41 @@ fun DynamicIslandHost(
                             }
                         )
                     }
-                    .then(
-                        if (isExpanded) {
-                            Modifier
-                        } else {
-                            Modifier.padding(
-                                horizontal = ObsidianMetrics.CompactPaddingHorizontal,
-                                vertical = ObsidianMetrics.CompactPaddingVertical
-                            )
-                        }
-                    )
             ) {
                 when (val state = uiState) {
                     is IslandUiState.Compact -> {
-                        IslandCompactContent(
-                            payload = state.payload,
-                            cutoutDeadZoneWidth = cutoutDeadZoneWidth
-                        )
+                        // Daraltma (Expanded -> Compact) geçişinde ikonların 180.dp kartın ortasına (y=90.dp)
+                        // düşüp kaybolmaması için Compact içerik her zaman üst-merkezde 172x36.dp olarak sabitlenir.
+                        Box(
+                            modifier = Modifier
+                                .size(
+                                    width = ObsidianMetrics.CompactWidth,
+                                    height = ObsidianMetrics.CompactHeight
+                                )
+                                .padding(
+                                    horizontal = ObsidianMetrics.CompactPaddingHorizontal,
+                                    vertical = ObsidianMetrics.CompactPaddingVertical
+                                )
+                        ) {
+                            IslandCompactContent(
+                                payload = state.payload,
+                                cutoutDeadZoneWidth = cutoutDeadZoneWidth
+                            )
+                        }
                     }
 
                     is IslandUiState.Expanded -> {
-                        IslandExpandedContent(
-                            payload = state.payload,
-                            orchestrator = orchestrator
-                        )
+                        Box(
+                            modifier = Modifier.size(
+                                width = ObsidianMetrics.ExpandedWidth,
+                                height = ObsidianMetrics.ExpandedHeight
+                            )
+                        ) {
+                            IslandExpandedContent(
+                                payload = state.payload,
+                                orchestrator = orchestrator
+                            )
+                        }
                     }
 
                     is IslandUiState.Split -> Unit
@@ -235,9 +241,9 @@ fun DynamicIslandHost(
 }
 
 /**
- * iOS tarzı Continuous Squircle (Süper Elips) eğrilerini üreten sıfır-tahsisli Shape.
+ * Donanım hızlandırmalı (RenderNode RoundRect Outline) kesintisiz kapsül/kart kırpma şekli.
  */
-internal class ContinuousSquircleShape(
+internal data class ContinuousSquircleShape(
     private val cornerRadiusPx: Float
 ) : Shape {
     override fun createOutline(
@@ -245,14 +251,17 @@ internal class ContinuousSquircleShape(
         layoutDirection: LayoutDirection,
         density: Density
     ): Outline {
-        val path = Path()
-        populateSquirclePath(
-            path = path,
-            width = size.width,
-            height = size.height,
-            cornerRadius = cornerRadiusPx
+        val maxRadius = min(size.width, size.height) * 0.5f
+        val r = cornerRadiusPx.coerceIn(0f, maxRadius)
+        return Outline.Rounded(
+            RoundRect(
+                left = 0f,
+                top = 0f,
+                right = size.width,
+                bottom = size.height,
+                cornerRadius = CornerRadius(r, r)
+            )
         )
-        return Outline.Generic(path)
     }
 }
 

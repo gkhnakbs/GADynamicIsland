@@ -17,8 +17,14 @@ object ObsidianRadius {
     /** sub-element small: 12dp */
     val SubElementSm: Dp = 12.dp
 
+    /** media artwork & shelf slot: 14dp */
+    val Artwork14: Dp = 14.dp
+
     /** DEFAULT: 1rem (16dp) — İç medya kapakları ve alt kontroller */
     val Default: Dp = 16.dp
+
+    /** bento card: 20dp */
+    val Bento20: Dp = 20.dp
 
     /** md: 1.5rem (24dp) */
     val Md: Dp = 24.dp
@@ -35,10 +41,18 @@ object ObsidianRadius {
     // Önceden tahsis edilmiş (Pre-allocated) CornerBasedShape nesneleri
     val ShapeSm: RoundedCornerShape = RoundedCornerShape(Sm)
     val ShapeSubElementSm: RoundedCornerShape = RoundedCornerShape(SubElementSm)
+    val ShapeInner12: RoundedCornerShape = ShapeSubElementSm
+    val ShapeArtwork14: RoundedCornerShape = RoundedCornerShape(Artwork14)
     val ShapeDefault: RoundedCornerShape = RoundedCornerShape(Default)
+    val ShapeCard16: RoundedCornerShape = ShapeDefault
+    val ShapeBento20: RoundedCornerShape = RoundedCornerShape(Bento20)
     val ShapeMd: RoundedCornerShape = RoundedCornerShape(Md)
+    val ShapeBento24: RoundedCornerShape = ShapeMd
+    val ShapeBento28: RoundedCornerShape = RoundedCornerShape(28.dp)
     val ShapeLg: RoundedCornerShape = RoundedCornerShape(Lg)
+    val ShapeExpanded36: RoundedCornerShape = RoundedCornerShape(36.dp)
     val ShapeFullCapsule: RoundedCornerShape = RoundedCornerShape(percent = 50)
+    val ShapeCapsule: RoundedCornerShape = ShapeFullCapsule
     val ShapeCircle: RoundedCornerShape = CircleShape
 }
 
@@ -69,23 +83,32 @@ object ObsidianSpacing {
  * DESIGN.md "## Components" bölümündeki milimetrik ada bileşen ölçüleri.
  */
 object ObsidianMetrics {
-    // 1. Pill Shell (The Island Base)
-    val CompactHeight: Dp = 38.dp
+    // 1. Pill Shell (The Island Base — Stitch Spec: 172 × 36dp)
+    val CompactHeight: Dp = 36.dp
     val CompactMinWidth: Dp = 120.dp
-    val CompactWidth: Dp = 168.dp
+    val CompactWidth: Dp = 172.dp
     val CompactPaddingHorizontal: Dp = 10.dp
     val CompactPaddingVertical: Dp = 4.dp
 
-    // 2. Minimal Dual (Split Metaball)
-    val SplitTotalWidth: Dp = 228.dp
+    // 2. Minimal Dual (Split Metaball — Stitch Spec: 236 × 36dp = 172 + 10 + 36 + padding)
+    val SplitTotalWidth: Dp = 218.dp
+    val SplitSpecContainerWidth: Dp = 236.dp
     val SplitBubbleSize: Dp = 36.dp
     val SplitGap: Dp = 10.dp
 
-    // 3. Expanded Heads-Up Card
+    // 2b. Sensor Wrap & Hardware Privacy (Stitch Spec: 68 × 36dp)
+    val SensorWrapWidth: Dp = 68.dp
+    val SensorWrapHeight: Dp = 36.dp
+
+    // 3. Expanded Heads-Up Card (Stitch Spec: 364dp width, 32dp radius)
     val ExpandedWidth: Dp = 364.dp
     val ExpandedHeight: Dp = 180.dp
     val ExpandedCornerRadius: Dp = 32.dp
-    val ExpandedPerimeterPadding: Dp = 12.dp
+    val ExpandedPerimeterPadding: Dp = 16.dp
+
+    // 3b. Transient Compact Pill Alerts (Stitch Spec: max 310 × 44dp)
+    val TransientPillMaxWidth: Dp = 310.dp
+    val TransientPillHeight: Dp = 44.dp
 
     // 4. Live Audio & Visualizer Bars
     val WaveformBarCount: Int = 4
@@ -112,6 +135,7 @@ object ObsidianMetrics {
     val CompactAvatarSize: Dp = 24.dp
     val ExpandedAvatarSize: Dp = 44.dp
     val ExpandedMediaArtworkSize: Dp = 56.dp
+    val ExpandedMediaArtSize: Dp = ExpandedMediaArtworkSize
 }
 
 @Immutable

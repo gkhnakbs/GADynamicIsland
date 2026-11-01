@@ -28,19 +28,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
-import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianTypography
 import kotlinx.coroutines.delay
@@ -261,6 +253,21 @@ fun IslandPayloadBadgeIcon(
         )
     } else {
         val accent = payload.accentColor
+        val symbol = when (payload) {
+            is IslandPayload.Media -> ObsidianSymbol.HEADPHONES
+            is IslandPayload.Navigation -> ObsidianSymbol.TURN_RIGHT
+            is IslandPayload.IncomingCall -> ObsidianSymbol.CALL
+            is IslandPayload.Timer -> ObsidianSymbol.TIMER
+            is IslandPayload.Delivery -> ObsidianSymbol.TWO_WHEELER
+            is IslandPayload.TransientSystemAlert -> {
+                if (payload.id == "hw_torch_control" || payload.id == "hardware_torch_card") {
+                    ObsidianSymbol.FLASHLIGHT_ON
+                } else {
+                    ObsidianSymbol.BOLT
+                }
+            }
+            is IslandPayload.NotchShelf -> ObsidianSymbol.WIDGETS
+        }
         Box(
             modifier = modifier
                 .size(size)
@@ -268,146 +275,19 @@ fun IslandPayloadBadgeIcon(
                 .background(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            accent.copy(alpha = 0.32f),
-                            accent.copy(alpha = 0.12f)
+                            accent.copy(alpha = 0.26f),
+                            accent.copy(alpha = 0.08f)
                         )
                     )
-                )
-                .drawWithCache {
-                    val glyphPath = Path()
-                    val strokePx = (this.size.minDimension * 0.11f).coerceAtLeast(1.5f)
-                    val strokeStyle = Stroke(
-                        width = strokePx,
-                        cap = StrokeCap.Round,
-                        join = StrokeJoin.Round
-                    )
-                    val w = this.size.width
-                    val h = this.size.height
-
-                    // İkon yolunu yalnızca boyut değiştiğinde önbellekte oluştur (Zero-Allocation Draw)
-                    glyphPath.reset()
-                    when (payload) {
-                        is IslandPayload.Navigation -> {
-                            // Sağa dönüş navigasyon oku
-                            glyphPath.moveTo(w * 0.32f, h * 0.72f)
-                            glyphPath.lineTo(w * 0.32f, h * 0.42f)
-                            glyphPath.lineTo(w * 0.70f, h * 0.42f)
-                            glyphPath.moveTo(w * 0.54f, h * 0.26f)
-                            glyphPath.lineTo(w * 0.72f, h * 0.42f)
-                            glyphPath.lineTo(w * 0.54f, h * 0.58f)
-                        }
-
-                        is IslandPayload.TransientSystemAlert -> {
-                            // Şimşek / Hızlı Şarj ikonu
-                            glyphPath.moveTo(w * 0.56f, h * 0.18f)
-                            glyphPath.lineTo(w * 0.30f, h * 0.54f)
-                            glyphPath.lineTo(w * 0.50f, h * 0.54f)
-                            glyphPath.lineTo(w * 0.44f, h * 0.82f)
-                            glyphPath.lineTo(w * 0.70f, h * 0.46f)
-                            glyphPath.lineTo(w * 0.50f, h * 0.46f)
-                            glyphPath.close()
-                        }
-
-                        is IslandPayload.Delivery -> {
-                            // Kargo / Paket kutusu ikonu
-                            glyphPath.moveTo(w * 0.50f, h * 0.22f)
-                            glyphPath.lineTo(w * 0.76f, h * 0.36f)
-                            glyphPath.lineTo(w * 0.76f, h * 0.66f)
-                            glyphPath.lineTo(w * 0.50f, h * 0.80f)
-                            glyphPath.lineTo(w * 0.24f, h * 0.66f)
-                            glyphPath.lineTo(w * 0.24f, h * 0.36f)
-                            glyphPath.close()
-                        }
-
-                        else -> Unit
-                    }
-
-                    onDrawBehind {
-                        when (payload) {
-                            is IslandPayload.Media -> {
-                                // Plak / Nota halkası
-                                drawCircle(
-                                    color = accent,
-                                    radius = w * 0.32f,
-                                    style = strokeStyle
-                                )
-                                drawCircle(
-                                    color = accent,
-                                    radius = w * 0.11f
-                                )
-                            }
-
-                            is IslandPayload.Navigation -> {
-                                drawPath(
-                                    path = glyphPath,
-                                    color = accent,
-                                    style = strokeStyle
-                                )
-                            }
-
-                            is IslandPayload.IncomingCall -> {
-                                // Ahize / Çağrı halkası
-                                drawCircle(
-                                    color = accent,
-                                    radius = w * 0.28f
-                                )
-                                drawCircle(
-                                    color = Color.Black,
-                                    radius = w * 0.10f
-                                )
-                            }
-
-                            is IslandPayload.Timer -> {
-                                // Kronometre kadranı ve ibresi
-                                drawCircle(
-                                    color = accent,
-                                    radius = w * 0.30f,
-                                    style = strokeStyle
-                                )
-                                drawLine(
-                                    color = accent,
-                                    start = Offset(w * 0.50f, h * 0.50f),
-                                    end = Offset(w * 0.50f, h * 0.32f),
-                                    strokeWidth = strokePx,
-                                    cap = StrokeCap.Round
-                                )
-                                drawLine(
-                                    color = accent,
-                                    start = Offset(w * 0.50f, h * 0.50f),
-                                    end = Offset(w * 0.64f, h * 0.50f),
-                                    strokeWidth = strokePx,
-                                    cap = StrokeCap.Round
-                                )
-                            }
-
-                            is IslandPayload.TransientSystemAlert -> {
-                                drawPath(
-                                    path = glyphPath,
-                                    color = accent
-                                )
-                            }
-
-                            is IslandPayload.Delivery -> {
-                                drawPath(
-                                    path = glyphPath,
-                                    color = accent,
-                                    style = strokeStyle
-                                )
-                            }
-
-                            is IslandPayload.NotchShelf -> {
-                                drawRoundRect(
-                                    color = accent,
-                                    topLeft = Offset(w * 0.25f, h * 0.28f),
-                                    size = Size(w * 0.50f, h * 0.44f),
-                                    cornerRadius = CornerRadius(strokePx, strokePx),
-                                    style = strokeStyle
-                                )
-                            }
-                        }
-                    }
-                }
-        )
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            ObsidianSymbolGlyph(
+                symbol = symbol,
+                tint = accent,
+                size = size * 0.68f
+            )
+        }
     }
 }
 

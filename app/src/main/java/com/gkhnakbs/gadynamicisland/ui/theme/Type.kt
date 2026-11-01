@@ -147,6 +147,11 @@ object ObsidianTypography {
     val LabelLgTabular = LabelLg.copy(fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS)
     val LabelMdTabular = LabelMd.copy(fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS)
     val LabelSmTabular = LabelSm.copy(fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS)
+
+    // Stitch Bento Spec pre-allocated typography aliases (Zero Runtime Allocation)
+    val TitleLg = HeadlineMdTabular
+    val TitleMd = HeadlineSm
+    val MicroBadge9 = LabelSmTabular
 }
 
 @Immutable

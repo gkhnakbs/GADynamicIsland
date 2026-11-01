@@ -3,9 +3,10 @@ package com.gkhnakbs.gadynamicisland.core.ui.island.core
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.view.Display
 import android.view.Gravity
 import android.view.View
-import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.Lifecycle
@@ -67,12 +68,25 @@ class IslandWindowController(
         gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         width = 0
         height = 0
+        windowAnimations = 0
         flags = BASE_COMPACT_FLAGS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         layoutInDisplayCutoutMode =
             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        runCatching {
+            val privateFlagsField = WindowManager.LayoutParams::class.java.getDeclaredField("privateFlags")
+            privateFlagsField.isAccessible = true
+            privateFlagsField.setInt(this, privateFlagsField.getInt(this) or PRIVATE_FLAG_NO_MOVE_ANIMATION)
+        }
     }
 
     companion object {
+        private const val PRIVATE_FLAG_NO_MOVE_ANIMATION = 0x00000040
+        private const val COMPACT_WINDOW_WIDTH_DP = 176
+        private const val SPLIT_WINDOW_WIDTH_DP = 240
+        private const val EXPANDED_WINDOW_WIDTH_DP = 380
+        private const val COMPACT_WINDOW_HEIGHT_DP = 38
+        private const val EXPANDED_WINDOW_HEIGHT_DP = 196
+
         private const val BASE_COMPACT_FLAGS =
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -85,12 +99,18 @@ class IslandWindowController(
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
     }
 
+    init {
+        // Servis bağlandığı ilk karede WindowMetrics üzerinden kamera deliğini senkron oku
+        detectDisplayCutout(null)
+    }
+
     fun attachView(composeView: View) {
         if (isViewAttached) return
+        detectDisplayCutout(composeView)
         windowManager.addView(composeView, layoutParams)
         isViewAttached = true
 
-        // Görünüm eklendikten hemen sonra fiziksel kamera deliği (DisplayCutout) koordinatlarını oku
+        // Görünüm eklendikten hemen sonra fiziksel kamera deliği (DisplayCutout) koordinatlarını doğrula
         composeView.post {
             detectDisplayCutout(composeView)
         }
@@ -105,27 +125,48 @@ class IslandWindowController(
     }
 
     /**
-     * Fiziksel kamera deliğinin ekran üzerindeki tam koordinatlarını hesaplar.
+     * Fiziksel kamera deliğinin (DisplayCutout) ekran üzerindeki tam koordinatlarını hesaplar.
+     *
+     * ÖNEMLİ: rootView.rootWindowInsets KULLANILMAZ; çünkü daraltılmış (ör. 192.dp genişliğinde)
+     * bir erişilebilirlik penceresinde rootWindowInsets pencere-içi (window-local) koordinat döner
+     * ve ekran merkezinden çıkarıldığında adayı sola (-288px vb.) kaydırır.
+     * Bunun yerine her zaman tam ekran (global display) koordinat uzayındaki Display.getCutout()
+     * ve maximumWindowMetrics kullanılır.
      */
-    fun detectDisplayCutout(rootView: View) {
-        val insets: WindowInsets = rootView.rootWindowInsets ?: return
-        val cutout = insets.displayCutout
+    fun detectDisplayCutout(rootView: View? = null) {
+        val displayManager = context.getSystemService(DisplayManager::class.java)
+        val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+        val maxWindowMetrics = runCatching { windowManager.maximumWindowMetrics }.getOrNull()
+
+        val cutout = defaultDisplay?.cutout
+            ?: maxWindowMetrics?.windowInsets?.displayCutout
 
         val topRect = cutout?.boundingRectTop?.takeIf { !it.isEmpty }
         val primaryRect: Rect? = topRect ?: cutout?.boundingRects?.firstOrNull()
 
-        val newGeometry = if (primaryRect != null && !primaryRect.isEmpty) {
-            val screenWidth = windowManager.currentWindowMetrics.bounds.width()
+        val screenWidth = maxWindowMetrics?.bounds?.width()
+            ?.takeIf { it > 0 }
+            ?: context.resources.displayMetrics.widthPixels
+
+        val newGeometry = if (primaryRect != null && !primaryRect.isEmpty && screenWidth > 0) {
             val cutoutCenter = primaryRect.centerX()
-            val offsetFromScreenCenter = cutoutCenter - (screenWidth / 2)
+            val rawOffsetFromCenter = cutoutCenter - (screenWidth / 2)
+            // Merkezdeki kamera deliklerinde (1-2px OEM yuvarlama farklarını) tam 0 merkezle
+            val offsetFromScreenCenter = if (kotlin.math.abs(rawOffsetFromCenter) <= dpToPx(4)) {
+                0
+            } else {
+                rawOffsetFromCenter
+            }
             val widthPx = primaryRect.width()
+            val pillHeightPx = dpToPx(36)
+            val centeredTopY = (primaryRect.centerY() - (pillHeightPx / 2)).coerceAtLeast(dpToPx(3))
 
             CutoutGeometry(
                 centerX = offsetFromScreenCenter,
-                topY = primaryRect.top.coerceAtLeast(dpToPx(4)),
+                topY = centeredTopY,
                 widthPx = widthPx,
                 heightPx = primaryRect.height(),
-                widthDp = (widthPx / density).coerceIn(20f, 120f)
+                widthDp = ((widthPx / density) + 8f).coerceIn(28f, 120f)
             )
         } else {
             // Cihazda raporlanan kesit yoksa varsayılan üst-orta hizalama
@@ -141,7 +182,7 @@ class IslandWindowController(
         val geometryChanged = cutoutGeometry != newGeometry
         cutoutGeometry = newGeometry
 
-        if (geometryChanged && isViewAttached && currentProfile != null && currentProfile != WindowBoundsProfile.ZERO_HIDDEN) {
+        if (geometryChanged && isViewAttached && rootView != null && currentProfile != null && currentProfile != WindowBoundsProfile.ZERO_HIDDEN) {
             val targetX = newGeometry.centerX + userOffsetXInPx
             val targetY = newGeometry.topY + userOffsetYInPx
             if (layoutParams.x != targetX || layoutParams.y != targetY) {
@@ -210,8 +251,8 @@ class IslandWindowController(
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
                 updateDimensionsAndFlags(
                     composeView = composeView,
-                    widthDp = 176,
-                    heightDp = 40,
+                    widthDp = COMPACT_WINDOW_WIDTH_DP,
+                    heightDp = COMPACT_WINDOW_HEIGHT_DP,
                     watchOutsideTouch = false,
                     focusable = false
                 )
@@ -222,8 +263,8 @@ class IslandWindowController(
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
                 updateDimensionsAndFlags(
                     composeView = composeView,
-                    widthDp = 240,
-                    heightDp = 42,
+                    widthDp = SPLIT_WINDOW_WIDTH_DP,
+                    heightDp = COMPACT_WINDOW_HEIGHT_DP,
                     watchOutsideTouch = false,
                     focusable = false
                 )
@@ -234,8 +275,8 @@ class IslandWindowController(
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
                 updateDimensionsAndFlags(
                     composeView = composeView,
-                    widthDp = 372,
-                    heightDp = 196,
+                    widthDp = EXPANDED_WINDOW_WIDTH_DP,
+                    heightDp = EXPANDED_WINDOW_HEIGHT_DP,
                     watchOutsideTouch = true,
                     focusable = effectiveFocusable
                 )
