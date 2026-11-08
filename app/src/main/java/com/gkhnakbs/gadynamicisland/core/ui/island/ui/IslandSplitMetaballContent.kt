@@ -16,16 +16,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -42,7 +42,7 @@ import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
 import kotlin.math.roundToInt
 
 /**
- * Split (Çoklu Görev / Bölünmüş Ada) modundaki sıvı ayrışma (Metaball) bileşeni.
+ * Split (Çoklu Görev / Bölünmüş Ada) modundaki sıvı ayrışma ve birleşme (Metaball Detach & Merge) bileşeni.
  *
  * Katman 1 (Sıvı Kütle Katmanı):
  *   RenderEffect.createBlurEffect + ColorMatrixColorFilter (Alfa kanalını 18 ile çarpıp -7 eşikleme)
@@ -60,24 +60,66 @@ fun IslandSplitMetaballContent(
     onExpandPrimary: (String) -> Unit,
     onExpandSecondary: (String) -> Unit,
     onSwapOrder: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compactWidthDp: Dp = ObsidianMetrics.CompactWidth,
+    dropletDiameterDp: Dp = ObsidianMetrics.SplitBubbleSize,
+    isSplitActive: Boolean = true,
+    primaryExpansionProgressProvider: () -> Float = { 1f },
+    separationGapStateProvider: ((Float) -> Unit)? = null,
+    onMergeCollapseFinished: () -> Unit = {}
 ) {
     val density = LocalDensity.current
+    val currentOnMergeCollapseFinished by rememberUpdatedState(onMergeCollapseFinished)
+    val currentGapObserver by rememberUpdatedState(separationGapStateProvider)
+    val mergedGapDp = -dropletDiameterDp.value
 
-    // Damlanın ana kapsülden kopma mesafesi: -16.dp (iç içe/birleşik) -> +10.dp (ayrılmış)
+    // Damlanın ana kapsülden kopma mesafesi:
+    // -dropletDiameterDp (tamamen ana kapsülün sağ ucunun içinde gömülü) <-> +10.dp (ayrılmış)
     // Animatable değeri yalnızca Draw ve Layout fazlarında okunur (0 Recomposition).
-    val separationGapDp = remember { Animatable(-16f) }
+    val separationGapDp = remember { Animatable(mergedGapDp) }
+    var lastPairKey by remember { mutableStateOf("") }
 
-    LaunchedEffect(splitState.primary.id, splitState.secondary.id) {
-        // İlk girişte veya görev sırası değiştiğinde (Swap) sıvı birleşip tekrar kopma fiziği
-        separationGapDp.snapTo(-14f)
-        separationGapDp.animateTo(
-            targetValue = 10f,
-            animationSpec = spring(
-                dampingRatio = 0.62f,
-                stiffness = Spring.StiffnessMediumLow
-            )
-        )
+    LaunchedEffect(isSplitActive, splitState.primary.id, splitState.secondary.id, mergedGapDp) {
+        if (isSplitActive) {
+            val pairKey = "${splitState.primary.id}|${splitState.secondary.id}"
+            if (lastPairKey.isNotEmpty() && lastPairKey != pairKey && separationGapDp.value > -20f) {
+                // Görev sırası değiştiğinde (Swap) veya ikincil görev değiştiğinde
+                // önce ana kapsülün içine doğru yatayda çekilip sıvı birleşme yapar
+                separationGapDp.animateTo(
+                    targetValue = mergedGapDp * 0.78f,
+                    animationSpec = spring(
+                        dampingRatio = 0.88f,
+                        stiffness = 520f
+                    )
+                ) {
+                    currentGapObserver?.invoke(value)
+                }
+            }
+            lastPairKey = pairKey
+            // Ana kapsülün sağ kenarından yatayda sıvı köprüyle süzülerek kopma (iOS Elastik Yay)
+            separationGapDp.animateTo(
+                targetValue = IslandTransitionKinematics.SPLIT_DETACHED_GAP_DP,
+                animationSpec = spring(
+                    dampingRatio = 0.68f,
+                    stiffness = 340f
+                )
+            ) {
+                currentGapObserver?.invoke(value)
+            }
+        } else {
+            // İkincil durum sonlandığında (Split -> Compact / Hidden):
+            // Damla aniden silinmez, yatayda sola doğru ana kapsülün içine çekilip birleşerek kaybolur
+            separationGapDp.animateTo(
+                targetValue = mergedGapDp,
+                animationSpec = spring(
+                    dampingRatio = 0.86f,
+                    stiffness = 420f
+                )
+            ) {
+                currentGapObserver?.invoke(value)
+            }
+            currentOnMergeCollapseFinished()
+        }
     }
 
     // Android 12+ (API 31+) GPU Metaball RenderEffect:
@@ -108,9 +150,6 @@ fun IslandSplitMetaballContent(
     val currentPrimaryId by rememberUpdatedState(splitState.primary.id)
     val currentSecondaryId by rememberUpdatedState(splitState.secondary.id)
 
-    val dropletDiameterDp = ObsidianMetrics.SplitBubbleSize
-    val maxGapDp = ObsidianMetrics.SplitGap
-
     Box(modifier = modifier.fillMaxSize()) {
         // =========================================================================
         // KATMAN 1: SİYAH SIVI KÜTLE KATMANI (Metaball Blur + Alpha Thresholding)
@@ -123,11 +162,12 @@ fun IslandSplitMetaballContent(
                     renderEffect = metaballRenderEffect
                 }
                 .drawWithCache {
+                    val compactWidthPx = compactWidthDp.toPx()
                     val dropletDiameterPx = dropletDiameterDp.toPx()
                     val dropletRadiusPx = dropletDiameterPx * 0.5f
-                    val maxGapPx = maxGapDp.toPx()
-                    // Ana kapsül genişliği: toplam genişlik - (36.dp damla + 10.dp hedef boşluk)
-                    val primaryPillWidthPx = (size.width - dropletDiameterPx - maxGapPx).coerceAtLeast(0f)
+                    // Sol ana kapsül genişliği her zaman en fazla 172.dp (CompactWidth) olur;
+                    // Compact -> Split geçişinin ilk karesinde 126.dp'ye çökme hatasını tamamen önler.
+                    val primaryPillWidthPx = size.width.coerceAtMost(compactWidthPx).coerceAtLeast(0f)
                     val pillHeightPx = size.height
                     val pillCornerRadius = CornerRadius(pillHeightPx * 0.5f, pillHeightPx * 0.5f)
                     val centerY = pillHeightPx * 0.5f
@@ -143,8 +183,9 @@ fun IslandSplitMetaballContent(
                             cornerRadius = pillCornerRadius
                         )
 
-                        // 2. Sağdan Kopan 36.dp Dairesel Siyah Damla (#000000 VoidBase OLED)
-                        val dropletLeftX = primaryPillWidthPx + currentGapPx
+                        // 2. Sağdan Kopan / Geri Yutulan 36.dp Dairesel Siyah Damla (#000000 VoidBase OLED)
+                        val dropletLeftX = (primaryPillWidthPx + currentGapPx)
+                            .coerceAtLeast(0f)
                         val dropletCenterX = dropletLeftX + dropletRadiusPx
                         drawCircle(
                             color = ObsidianColors.VoidBase,
@@ -164,10 +205,10 @@ fun IslandSplitMetaballContent(
                 .drawWithCache {
                     val strokePx = 1.dp.toPx()
                     val halfStroke = strokePx * 0.5f
+                    val compactWidthPx = compactWidthDp.toPx()
                     val dropletDiameterPx = dropletDiameterDp.toPx()
                     val dropletRadiusPx = dropletDiameterPx * 0.5f
-                    val maxGapPx = maxGapDp.toPx()
-                    val primaryPillWidthPx = (size.width - dropletDiameterPx - maxGapPx).coerceAtLeast(0f)
+                    val primaryPillWidthPx = size.width.coerceAtMost(compactWidthPx).coerceAtLeast(0f)
                     val pillHeightPx = size.height
                     val pillCorner = CornerRadius(
                         (pillHeightPx - strokePx) * 0.5f,
@@ -179,19 +220,19 @@ fun IslandSplitMetaballContent(
                         drawContent()
 
                         val currentGapPx = separationGapDp.value.dp.toPx()
-                        // Yalnızca damla kapsülden ayrıldığında iç konturları netleştir
-                        if (currentGapPx >= 2f) {
-                            drawRoundRect(
-                                brush = borderBrush,
-                                topLeft = Offset(halfStroke, halfStroke),
-                                size = Size(
-                                    (primaryPillWidthPx - strokePx).coerceAtLeast(0f),
-                                    (pillHeightPx - strokePx).coerceAtLeast(0f)
-                                ),
-                                cornerRadius = pillCorner,
-                                style = Stroke(width = strokePx)
-                            )
+                        // Ana kapsül konturu her zaman çizilir; damla konturu ise ayrıştığında netleşir
+                        drawRoundRect(
+                            brush = borderBrush,
+                            topLeft = Offset(halfStroke, halfStroke),
+                            size = Size(
+                                (primaryPillWidthPx - strokePx).coerceAtLeast(0f),
+                                (pillHeightPx - strokePx).coerceAtLeast(0f)
+                            ),
+                            cornerRadius = pillCorner,
+                            style = Stroke(width = strokePx)
+                        )
 
+                        if (currentGapPx >= 1.5f) {
                             val dropletCenterX = primaryPillWidthPx + currentGapPx + dropletRadiusPx
                             drawCircle(
                                 brush = borderBrush,
@@ -203,13 +244,13 @@ fun IslandSplitMetaballContent(
                     }
                 }
         ) {
-            // Sol Ana Kapsül Net İçeriği
+            // Sol Ana Kapsül Net İçeriği (172.dp sabit hedef genişlik)
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .layout { measurable, constraints ->
-                        val reserveRightPx = (dropletDiameterDp + maxGapDp).roundToPx()
-                        val primaryWidthPx = (constraints.maxWidth - reserveRightPx).coerceAtLeast(0)
+                        val targetPrimaryPx = compactWidthDp.roundToPx()
+                        val primaryWidthPx = constraints.maxWidth.coerceAtMost(targetPrimaryPx).coerceAtLeast(0)
                         val placeable = measurable.measure(
                             Constraints.fixed(primaryWidthPx, constraints.maxHeight)
                         )
@@ -223,16 +264,22 @@ fun IslandSplitMetaballContent(
                             onLongPress = { onSwapOrder() }
                         )
                     }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(
+                        horizontal = ObsidianMetrics.CompactPaddingHorizontal,
+                        vertical = ObsidianMetrics.CompactPaddingVertical
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 IslandCompactContent(
                     payload = splitState.primary,
-                    cutoutDeadZoneWidth = cutoutDeadZoneWidth
+                    cutoutDeadZoneWidth = cutoutDeadZoneWidth,
+                    pillHeight = dropletDiameterDp,
+                    expansionProgressProvider = primaryExpansionProgressProvider
                 )
             }
 
-            // Sağdaki 36.dp İkincil Damla Net İçeriği (Faz-Atlamalı Layout Konumlandırma)
+            // Sağdaki İkincil Damla Net İçeriği (Faz-Atlamalı Layout + Scale/Fade Konumlandırma)
+            val secondaryIconSize = (dropletDiameterDp - 14.dp).coerceIn(22.dp, 26.dp)
             Box(
                 modifier = Modifier
                     .size(dropletDiameterDp)
@@ -240,25 +287,38 @@ fun IslandSplitMetaballContent(
                         val dPx = dropletDiameterDp.roundToPx()
                         val placeable = measurable.measure(Constraints.fixed(dPx, dPx))
                         layout(dPx, dPx) {
-                            val maxGapPx = maxGapDp.toPx()
+                            val primaryPx = constraints.maxWidth.coerceAtMost(compactWidthDp.roundToPx())
                             val currentGapPx = separationGapDp.value.dp.toPx()
-                            // Sağ kenardan hedef konumuna göre anlık X kayması
-                            val deltaXPx = (currentGapPx - maxGapPx).roundToInt()
-                            placeable.placeRelative(deltaXPx, 0)
+                            val dropletLeftX = (primaryPx + currentGapPx).roundToInt().coerceAtLeast(0)
+                            placeable.placeRelative(dropletLeftX, 0)
                         }
                     }
-                    .align(Alignment.CenterEnd)
+                    .graphicsLayer {
+                        val gapDp = separationGapDp.value
+                        val scale = IslandTransitionKinematics.computeDropletContentScale(gapDp)
+                        scaleX = scale
+                        scaleY = scale
+                        alpha = IslandTransitionKinematics.computeDropletContentAlpha(gapDp)
+                    }
                     .pointerInput(Unit) {
                         detectTapGestures(
-                            onTap = { onExpandSecondary(currentSecondaryId) },
-                            onLongPress = { onSwapOrder() }
+                            onTap = {
+                                if (isSplitActive) {
+                                    onExpandSecondary(currentSecondaryId)
+                                }
+                            },
+                            onLongPress = {
+                                if (isSplitActive) {
+                                    onSwapOrder()
+                                }
+                            }
                         )
                     },
                 contentAlignment = Alignment.Center
             ) {
                 IslandPayloadBadgeIcon(
                     payload = splitState.secondary,
-                    size = 22.dp
+                    size = secondaryIconSize
                 )
             }
         }

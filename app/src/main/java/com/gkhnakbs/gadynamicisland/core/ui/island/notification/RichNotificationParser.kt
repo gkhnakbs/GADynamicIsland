@@ -1,11 +1,15 @@
 package com.gkhnakbs.gadynamicisland.core.ui.island.notification
 
 import android.app.Notification
+import android.app.PendingIntent
+import android.app.Person
 import android.content.Context
 import android.graphics.drawable.Icon
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
+import android.telephony.TelephonyManager
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -34,9 +38,13 @@ class RichNotificationParser(
         val id = sbn.key ?: "${pkg}_${sbn.id}"
 
         var title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
         var text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+        val messagingText = extractLatestMessagingText(extras)
+        val messagingSender = extractLatestMessagingSender(extras)
+        val tickerText = notification.tickerText?.toString()?.trim().orEmpty()
 
         // Android 15 / 16 (API 35-36) shortCriticalText anahtarı
         val shortCriticalText = extras.getCharSequence(KEY_SHORT_CRITICAL_TEXT)?.toString()?.trim().orEmpty()
@@ -44,33 +52,103 @@ class RichNotificationParser(
         var scrapedTurnIcon: ImageBitmap? = null
 
         // Extras boşsa RemoteViews View hiyerarşisinden kazıma (Fallback Scraping)
-        if (title.isEmpty() && text.isEmpty()) {
+        if (title.isEmpty() && text.isEmpty() && messagingText.isEmpty()) {
             val scraped = scrapeRemoteViews(context, pkg, notification)
             title = scraped.firstText
             text = scraped.secondText
             scrapedTurnIcon = scraped.primaryIcon
         }
 
-        val effectiveBody = bigText.ifEmpty { text }
-        val largeIcon = notification.getLargeIcon() ?: notification.smallIcon
+        if (title.isEmpty() && messagingSender.isNotEmpty()) {
+            title = messagingSender
+        }
+        if (title.isEmpty() && conversationTitle.isNotEmpty()) {
+            title = conversationTitle
+        }
 
-        // 1. Kritik Gelen Arama (CATEGORY_CALL veya CallStyle)
+        val effectiveBody = when {
+            messagingText.isNotEmpty() && bigText.isNotEmpty() && bigText.length > messagingText.length -> bigText
+            messagingText.isNotEmpty() -> messagingText
+            bigText.isNotEmpty() -> bigText
+            text.isNotEmpty() -> text
+            else -> tickerText
+        }
+        val callPerson = resolveCallPerson(extras)
+        if (title.isEmpty() && callPerson != null) {
+            title = callPerson.name?.toString()?.trim().orEmpty()
+        }
+        val largeIcon = notification.getLargeIcon() ?: callPerson?.icon ?: notification.smallIcon
+
+        // 1. Kritik Gelen / Aktif Arama (CATEGORY_CALL veya CallStyle)
         if (isIncomingCallNotification(notification, extras)) {
             val avatar = iconCache.getOrLoad(context, pkg, largeIcon)
             val actions = notification.actions.orEmpty()
-            val declineIntent = actions.firstOrNull { isDeclineAction(it.title?.toString()) }?.actionIntent
+
+            // Android 12+ (API 31+) Notification.CallStyle standart PendingIntent anahtarları
+            val styleAnswerIntent = resolvePendingIntentExtra(extras, Notification.EXTRA_ANSWER_INTENT)
+            val styleDeclineIntent = resolvePendingIntentExtra(extras, Notification.EXTRA_DECLINE_INTENT)
+            val styleHangUpIntent = resolvePendingIntentExtra(extras, Notification.EXTRA_HANG_UP_INTENT)
+
+            val actionDecline = actions.firstOrNull { isDeclineAction(it.title?.toString()) }?.actionIntent
+            val actionAccept = actions.firstOrNull { isAcceptAction(it.title?.toString()) }?.actionIntent
+
+            val declineIntent = styleDeclineIntent
+                ?: styleHangUpIntent
+                ?: actionDecline
                 ?: actions.firstOrNull()?.actionIntent
-            val acceptIntent = actions.firstOrNull { isAcceptAction(it.title?.toString()) }?.actionIntent
-                ?: actions.getOrNull(1)?.actionIntent
+
+            val fallbackAcceptAction = actions.firstOrNull { action ->
+                action.actionIntent != null &&
+                    action.actionIntent != declineIntent &&
+                    !isDeclineAction(action.title?.toString()) &&
+                    !isReplyAction(action.title?.toString())
+            }?.actionIntent
+
+            val acceptIntent = styleAnswerIntent
+                ?: actionAccept
+                ?: fallbackAcceptAction
+                ?: notification.fullScreenIntent
                 ?: notification.contentIntent
+
+            val callType = extras.getInt(Notification.EXTRA_CALL_TYPE, -1)
+            val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
+            val hasExplicitAnswer = styleAnswerIntent != null || actionAccept != null
+            val isDeviceInActiveCall = isSystemCallOffHook(context)
+            val isOngoing = inferIsOngoingCall(
+                callType = callType,
+                hasExplicitAnswer = hasExplicitAnswer,
+                showChronometer = showChronometer,
+                body = effectiveBody,
+                subText = subText,
+                title = title,
+                isDeviceInActiveCall = isDeviceInActiveCall
+            )
+
+            val callStartEpoch = if (isOngoing) {
+                notification.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
+            } else {
+                0L
+            }
+
+            val statusText = resolveCallStatusText(
+                isOngoing = isOngoing,
+                body = effectiveBody,
+                subText = subText
+            )
 
             return IslandPayload.IncomingCall(
                 id = id,
                 callerName = title.ifEmpty { "Gelen Arama" },
                 appName = resolveAppLabel(context, pkg),
+                statusText = statusText,
+                isOngoing = isOngoing,
+                isSpeakerphoneOn = false,
+                callStartEpochMillis = callStartEpoch,
                 avatar = avatar,
                 acceptIntent = acceptIntent,
-                declineIntent = declineIntent
+                declineIntent = declineIntent,
+                contentIntent = notification.contentIntent ?: notification.fullScreenIntent,
+                autoExpandOnArrival = !isOngoing
             )
         }
 
@@ -101,7 +179,36 @@ class RichNotificationParser(
             )
         }
 
-        // 4. Canlı Teslimat & Android 15/16 ProgressStyle
+        // 4. OTP / Doğrulama Kodu Geçici Uyarısı (Teslimat kontrolünden ÖNCE çalışır ki
+        // alışveriş/kargo uygulamalarından gelen doğrulama kodları kurye takibi sanılmasın)
+        val otpCode = extractOtpCodeIfPresent(title, effectiveBody)
+            ?: if (tickerText.isNotEmpty() && tickerText != effectiveBody) {
+                extractOtpCodeIfPresent(title, tickerText)
+            } else {
+                null
+            }
+        if (otpCode != null) {
+            val appIcon = iconCache.getOrLoad(context, pkg, largeIcon)
+            val appLabel = resolveAppLabel(context, pkg)
+            val senderLabel = resolveMessageSenderLabel(
+                title = title,
+                conversationTitle = conversationTitle,
+                messagingSender = messagingSender,
+                subText = subText,
+                appLabel = appLabel
+            )
+            return IslandPayload.TransientSystemAlert(
+                id = id,
+                title = senderLabel,
+                subtitle = "Doğrulama Kodu • Dokunarak kopyala",
+                badgeText = otpCode,
+                icon = appIcon,
+                durationMillis = 10_000L,
+                copyableText = otpCode
+            )
+        }
+
+        // 5. Canlı Teslimat & Android 15/16 ProgressStyle
         if (isDeliveryOrProgressNotification(pkg, notification, extras, title, effectiveBody)) {
             val trackerIconObj = resolveProgressTrackerIcon(extras)
             val trackerBitmap = iconCache.getOrLoad(context, pkg, trackerIconObj)
@@ -116,20 +223,6 @@ class RichNotificationParser(
                 extras = extras,
                 appIcon = appBitmap,
                 trackerIcon = trackerBitmap
-            )
-        }
-
-        // 5. OTP / Doğrulama Kodu Geçici Uyarısı (Preemption)
-        val otpCode = extractOtpCodeIfPresent(title, effectiveBody)
-        if (otpCode != null) {
-            val appIcon = iconCache.getOrLoad(context, pkg, notification.smallIcon)
-            return IslandPayload.TransientSystemAlert(
-                id = id,
-                title = "Doğrulama Kodu",
-                subtitle = title.ifEmpty { resolveAppLabel(context, pkg) },
-                badgeText = otpCode,
-                icon = appIcon,
-                durationMillis = 5000L
             )
         }
 
@@ -349,25 +442,338 @@ class RichNotificationParser(
         }
     }
 
-    private fun extractOtpCodeIfPresent(title: String, body: String): String? {
-        val combined = "$title $body"
-        val lower = combined.lowercase(TURKISH_LOCALE)
-        if (OTP_KEYWORDS.none { lower.contains(it) }) return null
-        return OTP_CODE_REGEX.find(combined)?.value
+    @Suppress("DEPRECATION")
+    private fun extractLatestMessagingText(extras: Bundle): String {
+        val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        if (!messages.isNullOrEmpty()) {
+            val sb = StringBuilder()
+            for (i in messages.indices.reversed()) {
+                val bundle = messages[i] as? Bundle ?: continue
+                val msgText = bundle.getCharSequence("text")?.toString()?.trim().orEmpty()
+                if (msgText.isNotEmpty()) {
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(msgText)
+                    break
+                }
+            }
+            if (sb.isNotEmpty()) return sb.toString()
+        }
+        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+        if (!textLines.isNullOrEmpty()) {
+            return textLines.lastOrNull()?.toString()?.trim().orEmpty()
+        }
+        return ""
     }
 
-    private fun isAcceptAction(label: String?): Boolean {
-        if (label.isNullOrBlank()) return false
-        val l = label.lowercase(TURKISH_LOCALE)
-        return l.contains("yanıtla") || l.contains("kabul") || l.contains("cevapla") ||
-            l.contains("answer") || l.contains("accept")
+    @Suppress("DEPRECATION")
+    private fun extractLatestMessagingSender(extras: Bundle): String {
+        val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        if (!messages.isNullOrEmpty()) {
+            for (i in messages.indices.reversed()) {
+                val bundle = messages[i] as? Bundle ?: continue
+                val senderPerson = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    bundle.getParcelable("sender_person", Person::class.java)
+                } else {
+                    bundle.getParcelable("sender_person") as? Person
+                }
+                val personName = senderPerson?.name?.toString()?.trim().orEmpty()
+                if (personName.isNotEmpty()) return personName
+
+                val senderText = bundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
+                if (senderText.isNotEmpty()) return senderText
+            }
+        }
+        return ""
     }
 
-    private fun isDeclineAction(label: String?): Boolean {
+    internal fun resolveMessageSenderLabel(
+        title: String,
+        conversationTitle: String = "",
+        messagingSender: String = "",
+        subText: String = "",
+        appLabel: String = ""
+    ): String {
+        val cleanTitle = title.trim()
+        val cleanSender = messagingSender.trim()
+        val cleanConv = conversationTitle.trim()
+        val cleanSub = subText.trim()
+        return when {
+            cleanSender.isNotEmpty() && (cleanTitle.isEmpty() || isGenericMessagingHeader(cleanTitle, appLabel)) -> cleanSender
+            cleanTitle.isNotEmpty() && !isGenericMessagingHeader(cleanTitle, appLabel) -> cleanTitle
+            cleanConv.isNotEmpty() -> cleanConv
+            cleanSender.isNotEmpty() -> cleanSender
+            cleanSub.isNotEmpty() -> cleanSub
+            cleanTitle.isNotEmpty() -> cleanTitle
+            appLabel.isNotEmpty() -> appLabel
+            else -> "Mesaj"
+        }
+    }
+
+    private fun isGenericMessagingHeader(header: String, appLabel: String): Boolean {
+        val norm = normalizeForOtpSearch(header)
+        if (appLabel.isNotBlank() && norm == normalizeForOtpSearch(appLabel)) return true
+        return norm == "mesaj" ||
+            norm == "mesajlar" ||
+            norm == "messages" ||
+            norm == "yeni mesaj" ||
+            norm == "new message" ||
+            norm == "sms" ||
+            norm.startsWith("dogrulama kodu")
+    }
+
+    /**
+     * Türkçe ve İngilizce bildirim/SMS metinlerinden ("verification", "code", "parola",
+     * "şifre", "otp", "kod", "sifre" anahtar kelimeleri temelinde) tarih, para tutarı,
+     * kart son 4 hanesi ve SMS operatör kodlarını (B002 vb.) eleyerek gerçek OTP kodunu ayıklar.
+     */
+    internal fun extractOtpCodeIfPresent(title: String, body: String): String? {
+        val combinedRaw = if (body.isNotBlank()) "$title $body" else title
+        if (combinedRaw.isBlank()) return null
+
+        val normalizedCombined = normalizeForOtpSearch(combinedRaw)
+
+        // 1. Anahtar kelime kontrolü ("verification", "code", "parola", "şifre", "otp", "kod", "sifre" + çekimleri)
+        val keywordMatches = OTP_KEYWORD_REGEX.findAll(normalizedCombined).toList()
+        if (keywordMatches.isEmpty()) return null
+
+        // 2. İndirim/kupon/promosyon/kargo/hata kodu gibi sahte pozitifleri ele (güçlü doğrulama ifadesi yoksa)
+        val hasFalsePositiveContext = OTP_NEGATIVE_CONTEXT_REGEX.containsMatchIn(normalizedCombined)
+        val hasStrongAuthContext = OTP_STRONG_AUTH_REGEX.containsMatchIn(normalizedCombined)
+        if (hasFalsePositiveContext && !hasStrongAuthContext) return null
+
+        // 3. Önce mesaj gövdesinde (body) aday ara (title içindeki "3340" gibi 4 haneli SMS başlıklarını seçmemek için)
+        val searchSource = if (body.isNotBlank()) body else title
+        return findBestOtpCandidateInText(searchSource)
+            ?: if (body.isNotBlank() && title.length > 8) findBestOtpCandidateInText(title) else null
+    }
+
+    private fun findBestOtpCandidateInText(sourceText: String): String? {
+        val normalizedSource = normalizeForOtpSearch(sourceText)
+        val keywordPositions = OTP_KEYWORD_REGEX.findAll(normalizedSource)
+            .map { it.range }
+            .toList()
+
+        // Tarih aralıklarını (ör. 08.11.2026 veya 2026-11-08) önceden işaretle
+        val excludedRanges = ArrayList<IntRange>(4)
+        DATE_PATTERN_REGEX.findAll(normalizedSource).forEach { excludedRanges.add(it.range) }
+        DECIMAL_AMOUNT_REGEX.findAll(normalizedSource).forEach { excludedRanges.add(it.range) }
+
+        var bestCode: String? = null
+        var bestScore = Int.MIN_VALUE
+
+        for (match in OTP_CANDIDATE_REGEX.findAll(sourceText)) {
+            val range = match.range
+            if (excludedRanges.any { range.first <= it.last && it.first <= range.last }) {
+                continue
+            }
+
+            // G-591024 veya 482-910 veya 482910 formatından yalnızca rakamları çıkar
+            val cleanDigits = match.value.filter { it.isDigit() }
+            if (cleanDigits.length !in 4..8) continue
+
+            // Operatör B-kodu (B001, B002, B016, M001) veya telefon/kart numarası parçası kontrolü
+            val prefixStart = (range.first - 2).coerceAtLeast(0)
+            val immediatePrefix = normalizedSource.substring(prefixStart, range.first)
+            if (OPERATOR_CODE_PREFIX_REGEX.containsMatchIn(immediatePrefix + cleanDigits)) {
+                continue
+            }
+
+            val windowBeforeStart = (range.first - 24).coerceAtLeast(0)
+            val contextBefore = normalizedSource.substring(windowBeforeStart, range.first)
+            val windowAfterEnd = (range.last + 1 + 24).coerceAtMost(normalizedSource.length)
+            val contextAfter = normalizedSource.substring((range.last + 1).coerceAtMost(normalizedSource.length), windowAfterEnd)
+
+            // Para birimi (TL, TRY, USD, EUR, ₺, $, €) ile biten veya başlayan tutarları kesin olarak ele
+            if (CURRENCY_AFTER_REGEX.containsMatchIn(contextAfter) ||
+                CURRENCY_BEFORE_REGEX.containsMatchIn(contextBefore)
+            ) {
+                continue
+            }
+
+            var score = when (cleanDigits.length) {
+                6 -> 30
+                5 -> 20
+                4 -> 12
+                else -> 10
+            }
+
+            // Tireli veya G- ön ekli gerçek OTP formatlarına ("G-591024", "482-910") ekstra puan
+            if (match.value.startsWith("G-", ignoreCase = true) || match.value.contains('-')) {
+                score += 25
+            }
+
+            // Kart son 4 hanesi ("sonu 4512", "4512 ile biten", "4512 nolu") cezası
+            if (CARD_OR_ORDER_CONTEXT_BEFORE_REGEX.containsMatchIn(contextBefore) ||
+                CARD_OR_ORDER_CONTEXT_AFTER_REGEX.containsMatchIn(contextAfter)
+            ) {
+                score -= 55
+            }
+
+            // Anahtar kelimelere ("verification", "code", "parola", "sifre", "otp", "kod") yakınlık puanı
+            for (kwRange in keywordPositions) {
+                val distAfterKeyword = range.first - kwRange.last
+                val distBeforeKeyword = kwRange.first - range.last
+                when {
+                    distAfterKeyword in 0..28 -> score += 50
+                    distBeforeKeyword in 0..24 -> score += 42
+                    distAfterKeyword in 29..60 -> score += 20
+                }
+            }
+
+            if (score > bestScore && score > 0) {
+                bestScore = score
+                bestCode = cleanDigits
+            }
+        }
+
+        return bestCode
+    }
+
+    internal fun normalizeForOtpSearch(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                '\u0307' -> continue // Combining dot above
+                'İ', 'I', 'ı', 'i' -> sb.append('i')
+                'Ş', 'ş' -> sb.append('s')
+                'Ğ', 'ğ' -> sb.append('g')
+                'Ü', 'ü' -> sb.append('u')
+                'Ö', 'ö' -> sb.append('o')
+                'Ç', 'ç' -> sb.append('c')
+                in 'A'..'Z' -> sb.append(ch + 32)
+                else -> sb.append(ch.lowercaseChar())
+            }
+        }
+        return sb.toString()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveCallPerson(extras: Bundle): Person? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(Notification.EXTRA_CALL_PERSON, Person::class.java)
+        } else {
+            extras.getParcelable(Notification.EXTRA_CALL_PERSON) as? Person
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolvePendingIntentExtra(extras: Bundle, key: String): PendingIntent? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(key, PendingIntent::class.java)
+        } else {
+            extras.getParcelable(key) as? PendingIntent
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isSystemCallOffHook(context: Context): Boolean {
+        val audioState = runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            when (am?.mode) {
+                AudioManager.MODE_RINGTONE -> false
+                AudioManager.MODE_IN_CALL, AudioManager.MODE_IN_COMMUNICATION -> true
+                else -> null
+            }
+        }.getOrNull()
+        if (audioState != null) return audioState
+
+        return runCatching {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            when (tm?.callState) {
+                TelephonyManager.CALL_STATE_RINGING, TelephonyManager.CALL_STATE_IDLE -> false
+                TelephonyManager.CALL_STATE_OFFHOOK -> true
+                else -> false
+            }
+        }.getOrDefault(false)
+    }
+
+    internal fun inferIsOngoingCall(
+        callType: Int,
+        hasExplicitAnswer: Boolean,
+        showChronometer: Boolean,
+        body: String,
+        subText: String,
+        title: String = "",
+        isDeviceInActiveCall: Boolean = true
+    ): Boolean {
+        if (callType == Notification.CallStyle.CALL_TYPE_INCOMING ||
+            callType == Notification.CallStyle.CALL_TYPE_SCREENING
+        ) {
+            return false
+        }
+        if (hasExplicitAnswer) {
+            return false
+        }
+        val combined = normalizeForOtpSearch("$title $body $subText")
+        val hasIncomingKeyword = combined.contains("gelen arama") ||
+            combined.contains("gelen cagri") ||
+            combined.contains("incoming") ||
+            combined.contains("ariyor") ||
+            combined.contains("calling") ||
+            combined.contains("caliyor") ||
+            combined.contains("ringing") ||
+            combined.contains("bekliyor")
+        if (hasIncomingKeyword) {
+            return false
+        }
+        if (callType == Notification.CallStyle.CALL_TYPE_ONGOING) {
+            return true
+        }
+        if (!isDeviceInActiveCall) {
+            return false
+        }
+        if (showChronometer) {
+            return true
+        }
+        return combined.contains("devam eden") ||
+            combined.contains("ongoing") ||
+            combined.contains("aktif gorusme") ||
+            combined.contains("gorusme suruyor")
+    }
+
+    internal fun resolveCallStatusText(
+        isOngoing: Boolean,
+        body: String,
+        subText: String
+    ): String {
+        val cleanBody = body.trim()
+        val cleanSub = subText.trim()
+        return if (isOngoing) {
+            when {
+                cleanBody.isNotBlank() && !CLOCK_TIME_REGEX.matches(cleanBody) -> cleanBody
+                cleanSub.isNotBlank() && !CLOCK_TIME_REGEX.matches(cleanSub) -> cleanSub
+                else -> "Görüşme Aktif"
+            }
+        } else {
+            when {
+                cleanBody.isNotBlank() && !CLOCK_TIME_REGEX.matches(cleanBody) -> cleanBody
+                cleanSub.isNotBlank() && !CLOCK_TIME_REGEX.matches(cleanSub) -> cleanSub
+                else -> "Gelen Arama • Çalıyor..."
+            }
+        }
+    }
+
+    internal fun isAcceptAction(label: String?): Boolean {
         if (label.isNullOrBlank()) return false
-        val l = label.lowercase(TURKISH_LOCALE)
-        return l.contains("reddet") || l.contains("kapat") || l.contains("decline") ||
-            l.contains("reject") || l.contains("dismiss")
+        val l = normalizeForOtpSearch(label)
+        return l.contains("yanitla") || l.contains("kabul") || l.contains("cevapla") ||
+            l.contains("answer") || l.contains("accept") || l.contains("katil") ||
+            l.contains("join") || l == "ac"
+    }
+
+    internal fun isDeclineAction(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val l = normalizeForOtpSearch(label)
+        return l.contains("reddet") || l.contains("kapat") || l.contains("sonlandir") ||
+            l.contains("bitir") || l.contains("decline") || l.contains("reject") ||
+            l.contains("dismiss") || l.contains("hang up") || l.contains("hangup") ||
+            l.contains("end") || l.contains("ayril") || l.contains("leave")
+    }
+
+    internal fun isReplyAction(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val l = normalizeForOtpSearch(label)
+        return l.contains("mesaj") || l.contains("sms") || l.contains("reply") || l.contains("message")
     }
 
     private fun resolveAppLabel(context: Context, packageName: String): String {
@@ -398,7 +804,40 @@ class RichNotificationParser(
             RegexOption.IGNORE_CASE
         )
         private val CLOCK_TIME_REGEX = Regex("""\b([01]?\d|2[0-3]):[0-5]\d\b""")
-        private val OTP_CODE_REGEX = Regex("""\b\d{4,8}\b""")
+
+        // Kullanıcının belirttiği anahtar kelimeler ("verification", "code", "parola", "şifre", "otp", "kod", "sifre")
+        // ve Türkçe çekim eklerini (kodunuz, şifreniz, parolanız vb.) yakalayan normalize edilmiş Regex:
+        private val OTP_KEYWORD_REGEX = Regex(
+            """\b(?:verification|code(?:s)?|passcode|parola\w*|sifre\w*|otp|kod(?:u|un|unuz|lar\w*)?|dogrulama|onay\s+kod\w*|guvenlik\s+kod\w*)\b"""
+        )
+        private val OTP_STRONG_AUTH_REGEX = Regex(
+            """\b(?:verification|otp|passcode|dogrulama|tek\s+kullanim\w*|3d\s*secure|giris|login|iki\s+asamali|2fa)\b"""
+        )
+        private val OTP_NEGATIVE_CONTEXT_REGEX = Regex(
+            """\b(?:indirim\s+kod\w*|promosyon\s+kod\w*|kupon\s+kod\w*|kampanya\s+kod\w*|hata\s+kod\w*|error\s+code|posta\s+kod\w*|zip\s*code|barkod)\b"""
+        )
+        private val OTP_CANDIDATE_REGEX = Regex(
+            """\b(?:[Gg]-\d{4,8}|\d{3}-\d{3}|\d{4,8})\b"""
+        )
+        private val DATE_PATTERN_REGEX = Regex(
+            """\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b"""
+        )
+        private val DECIMAL_AMOUNT_REGEX = Regex(
+            """\b\d{1,3}(?:[.,]\d{3})+[.,]\d{2}\b|\b\d+[.,]\d{2}\b"""
+        )
+        private val OPERATOR_CODE_PREFIX_REGEX = Regex("""^[bm]0\d{2,3}$""")
+        private val CURRENCY_AFTER_REGEX = Regex(
+            """^\s*(?:tl|try|usd|eur|gbp|lira|kurus|kr\b|₺|\$|€)"""
+        )
+        private val CURRENCY_BEFORE_REGEX = Regex(
+            """(?:₺|\$|€|tl|usd|eur)\s*$"""
+        )
+        private val CARD_OR_ORDER_CONTEXT_BEFORE_REGEX = Regex(
+            """\b(?:sonu|kart\w*|hesap\w*|siparis\s*no\w*|takip\s*no\w*)\s*[:.]?\s*$"""
+        )
+        private val CARD_OR_ORDER_CONTEXT_AFTER_REGEX = Regex(
+            """^\s*(?:ile\s+biten|no['’]?lu|nolu|numarali)"""
+        )
 
         private val NAVIGATION_PACKAGES = setOf(
             "com.google.android.apps.maps",
@@ -436,10 +875,6 @@ class RichNotificationParser(
 
         private val DELIVERY_TRIGGER_KEYWORDS = listOf(
             "siparişin", "kurye", "teslimat", "hazırlanıyor", "yolda"
-        )
-
-        private val OTP_KEYWORDS = listOf(
-            "doğrulama", "onay kodu", "güvenlik kodu", "şifre", "verification", "otp", "passcode"
         )
     }
 }

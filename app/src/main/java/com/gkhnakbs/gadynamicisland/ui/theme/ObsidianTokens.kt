@@ -100,9 +100,9 @@ object ObsidianMetrics {
     val SensorWrapWidth: Dp = 68.dp
     val SensorWrapHeight: Dp = 36.dp
 
-    // 3. Expanded Heads-Up Card (Stitch Spec: 364dp width, 32dp radius)
+    // 3. Expanded Heads-Up Card (Stitch Spec: 364dp width, 32dp radius; üst kamera/statusBar boşluğu WindowInsets.statusBarsPadding ile dinamik eklenir)
     val ExpandedWidth: Dp = 364.dp
-    val ExpandedHeight: Dp = 180.dp
+    val ExpandedHeight: Dp = 176.dp
     val ExpandedCornerRadius: Dp = 32.dp
     val ExpandedPerimeterPadding: Dp = 16.dp
 

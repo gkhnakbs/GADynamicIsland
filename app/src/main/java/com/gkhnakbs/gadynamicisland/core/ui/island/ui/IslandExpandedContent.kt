@@ -1,6 +1,7 @@
 package com.gkhnakbs.gadynamicisland.core.ui.island.ui
 
 import android.os.SystemClock
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -10,22 +11,28 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
@@ -38,17 +45,23 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.gkhnakbs.gadynamicisland.core.ui.island.core.CutoutGeometry
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
+import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandWindowController
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.TorchStrengthController
 import com.gkhnakbs.gadynamicisland.core.ui.island.media.MediaTimelineAnchor
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.AudioOutputRoute
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianRadius
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianTypography
 import kotlin.math.roundToInt
@@ -56,9 +69,29 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 /**
+ * Cihazın gerçek DisplayCutout (cutoutPath + boundingRectTop), statusBar yüksekliği ve ekran
+ * genişliğini tek seferde hesaplayıp önbelleğe alan sıfır-maliyetli geometri sağlayıcısı.
+ */
+@Composable
+internal fun rememberDeviceCutoutGeometry(): CutoutGeometry {
+    val context = LocalContext.current
+    val bridgeGeometry by IslandServiceBridge.cutoutGeometryFlow.collectAsStateWithLifecycle()
+    val fallbackGeometry = remember(context) {
+        IslandWindowController.computeCutoutGeometry(context)
+    }
+    return bridgeGeometry ?: fallbackGeometry
+}
+
+@Composable
+internal fun rememberDynamicStatusBarTopDp(): Dp {
+    val geometry = rememberDeviceCutoutGeometry()
+    return geometry.statusBarClearanceDp.dp
+}
+
+/**
  * Stitch "Dynamic Island Bento Spec" (Section B & Section C) ile birebir uyumlu,
  * OLED #000000 zemin, Geist tabular-nums tipografi ve sıfır-tahsisli (drawWithCache)
- * GPU katmanlarıyla çalışan Expanded (Genişlemiş Kart - 364x180.dp) içerik katmanı.
+ * GPU katmanlarıyla çalışan Expanded (Genişlemiş Kart) içerik katmanı.
  */
 @Composable
 fun IslandExpandedContent(
@@ -66,10 +99,48 @@ fun IslandExpandedContent(
     orchestrator: IslandEventOrchestrator,
     modifier: Modifier = Modifier
 ) {
+    val topStatusBarClearanceDp = rememberDynamicStatusBarTopDp()
+    val mediaAccentColor = (payload as? IslandPayload.Media)?.accentColor
+    // Dış siyah çerçeve (#000000) kamera deliğinin en üstünden başlarken,
+    // arka plan ambiyans gradyanı (Media) kamera deliği merkezini aydınlatmadan sol albüm kapağı
+    // etrafına yayılır; içerikler ise cihazın kamera/statusBar yüksekliği kadar aşağıdan başlar.
     Box(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .drawWithCache {
+                val cornerPx = ObsidianMetrics.ExpandedCornerRadius.toPx()
+                val cardCorner = CornerRadius(cornerPx, cornerPx)
+                val glowCenterX = (16.dp + 24.dp).toPx()
+                val glowCenterY = (topStatusBarClearanceDp + 30.dp).toPx()
+                val glowRadius = size.width * 0.44f
+                val ambientBrush = if (mediaAccentColor != null) {
+                    Brush.radialGradient(
+                        colors = listOf(
+                            mediaAccentColor.copy(alpha = 0.22f),
+                            ObsidianColors.SecondaryContainer.copy(alpha = 0.09f),
+                            Color.Transparent
+                        ),
+                        center = Offset(glowCenterX, glowCenterY),
+                        radius = glowRadius.coerceAtLeast(1f)
+                    )
+                } else {
+                    null
+                }
+                onDrawBehind {
+                    if (ambientBrush != null) {
+                        drawRoundRect(
+                            brush = ambientBrush,
+                            cornerRadius = cardCorner
+                        )
+                    }
+                }
+            }
+            .windowInsetsPadding(WindowInsets(top = topStatusBarClearanceDp))
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                bottom = 14.dp
+            )
     ) {
         when (payload) {
             is IslandPayload.Media -> ExpandedMediaCard(
@@ -146,11 +217,31 @@ internal fun ExpandedMediaCard(
         )
     }
 
-    // Draw fazını tetikleyen primitive float state (Composition fazında okunmaz -> 0 Recomposition)
-    val drawTickState = remember { mutableFloatStateOf(0f) }
+    val totalSec = (timelineAnchor.durationMs / 1000L).toInt().coerceAtLeast(1)
+
+    // Draw fazını tetikleyen primitive float state (Scrubber çubuğu için 0 Recomposition)
+    val drawTickState = remember(timelineAnchor) {
+        mutableFloatStateOf(timelineAnchor.computeProgressFraction())
+    }
+    // Saniye sayaçlarını (01:24 / -02:35) şarkı çalarken canlı ilerleten primitive int state (yalnızca saniyede 1 kez güncellenir)
+    val currentSecState = remember(timelineAnchor) {
+        mutableIntStateOf(
+            (timelineAnchor.computeCurrentPositionMs() / 1000L).toInt().coerceIn(0, totalSec)
+        )
+    }
     var isFavorite by remember { mutableStateOf(true) }
 
-    LaunchedEffect(timelineAnchor.isPlaying) {
+    // Kullanıcı parmağıyla çubuğu kaydırırken (scrubbing) anlık kesir ve durumu tutar
+    var isScrubbing by remember { mutableStateOf(false) }
+    val scrubFractionState = remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(timelineAnchor, isScrubbing) {
+        if (isScrubbing) return@LaunchedEffect
+        drawTickState.floatValue = timelineAnchor.computeProgressFraction()
+        currentSecState.intValue = (timelineAnchor.computeCurrentPositionMs() / 1000L)
+            .toInt()
+            .coerceIn(0, totalSec)
+
         if (!timelineAnchor.isPlaying) return@LaunchedEffect
         var lastTickMs = 0L
         while (isActive) {
@@ -158,34 +249,26 @@ internal fun ExpandedMediaCard(
                 if (frameMs - lastTickMs >= 250L) {
                     lastTickMs = frameMs
                     drawTickState.floatValue = timelineAnchor.computeProgressFraction()
+                    val liveSec = (timelineAnchor.computeCurrentPositionMs() / 1000L)
+                        .toInt()
+                        .coerceIn(0, totalSec)
+                    if (currentSecState.intValue != liveSec) {
+                        currentSecState.intValue = liveSec
+                    }
                 }
             }
         }
     }
 
-    val snapshotPosMs = timelineAnchor.computeCurrentPositionMs()
-    val totalSec = (timelineAnchor.durationMs / 1000L).toInt().coerceAtLeast(1)
-    val currentSec = (snapshotPosMs / 1000L).toInt().coerceIn(0, totalSec)
+    val currentSec = if (isScrubbing) {
+        (totalSec * scrubFractionState.floatValue).roundToInt().coerceIn(0, totalSec)
+    } else {
+        currentSecState.intValue
+    }
     val remainingSec = (totalSec - currentSec).coerceAtLeast(0)
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .drawWithCache {
-                // Stitch Spec: Ambient Radial Backlight Glow (-top-12 -left-12 w-48 h-48)
-                val ambientBrush = Brush.radialGradient(
-                    colors = listOf(
-                        ObsidianColors.SecondaryContainer.copy(alpha = 0.14f),
-                        media.accentColor.copy(alpha = 0.08f),
-                        Color.Transparent
-                    ),
-                    center = Offset(size.width * 0.15f, size.height * 0.20f),
-                    radius = size.width * 0.52f
-                )
-                onDrawBehind {
-                    drawRect(brush = ambientBrush)
-                }
-            },
+        modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         // Üst Satır: 52.dp (14.dp radius) Albüm Kapağı + Başlık/Sanatçı + Buds Pro Bluetooth Pill
@@ -195,7 +278,15 @@ internal fun ExpandedMediaCard(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .pointerInput(media.id) {
+                        detectTapGestures(
+                            onTap = {
+                                IslandServiceBridge.dispatchMediaOpenSourceApp()
+                            }
+                        )
+                    },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -261,66 +352,115 @@ internal fun ExpandedMediaCard(
             }
         }
 
-        // Orta Üst: Lyrics Synchronized Strip (♪ We're up all night to get lucky...)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(ObsidianRadius.ShapeFullCapsule)
-                .background(ObsidianColors.SurfaceContainerLowest.copy(alpha = 0.85f))
-                .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeFullCapsule)
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            ObsidianSymbolGlyph(
-                symbol = ObsidianSymbol.LYRICS,
-                tint = ObsidianColors.PrimaryContainer,
-                size = 13.dp
-            )
-            Text(
-                text = "♪ We're up all night to get lucky...",
-                color = ObsidianColors.PrimaryContainer,
-                style = ObsidianTypography.LabelMd,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            DynamicColorAudioWaveform(
-                accentColor = ObsidianColors.PrimaryContainer,
-                isPlaying = media.isPlaying,
-                modifier = Modifier.size(width = 18.dp, height = 12.dp)
-            )
-        }
-
-        // Orta Alt: Faz-atlamalı GPU Scrubber Bar + Tabular Süreler
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Spacer(
+        // Orta Üst: Yalnızca medya oturumunda gerçek şarkı sözü (lyricsLine) varsa gösterilir
+        if (!media.lyricsLine.isNullOrBlank()) {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(4.dp)
+                    .clip(ObsidianRadius.ShapeFullCapsule)
+                    .background(ObsidianColors.SurfaceContainerLowest.copy(alpha = 0.85f))
+                    .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeFullCapsule)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.LYRICS,
+                    tint = ObsidianColors.PrimaryContainer,
+                    size = 13.dp
+                )
+                Text(
+                    text = media.lyricsLine,
+                    color = ObsidianColors.PrimaryContainer,
+                    style = ObsidianTypography.LabelMd,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Orta Alt: Dokunmatik & Sürüklenebilir (Interactive Seek/Scrub) GPU Scrubber Bar + Tabular Süreler
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(20.dp)
+                    .pointerInput(timelineAnchor) {
+                        detectTapGestures { offset ->
+                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            val targetFraction = (offset.x / widthPx).coerceIn(0f, 1f)
+                            drawTickState.floatValue = targetFraction
+                            currentSecState.intValue = (totalSec * targetFraction).roundToInt().coerceIn(0, totalSec)
+                            IslandServiceBridge.dispatchMediaSeekToFraction(targetFraction)
+                        }
+                    }
+                    .pointerInput(timelineAnchor) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { startOffset ->
+                                val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                                val startFrac = (startOffset.x / widthPx).coerceIn(0f, 1f)
+                                isScrubbing = true
+                                scrubFractionState.floatValue = startFrac
+                                drawTickState.floatValue = startFrac
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                change.consume()
+                                val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                                val dragFrac = (change.position.x / widthPx).coerceIn(0f, 1f)
+                                scrubFractionState.floatValue = dragFrac
+                                drawTickState.floatValue = dragFrac
+                            },
+                            onDragEnd = {
+                                val finalFrac = scrubFractionState.floatValue.coerceIn(0f, 1f)
+                                isScrubbing = false
+                                drawTickState.floatValue = finalFrac
+                                currentSecState.intValue = (totalSec * finalFrac).roundToInt().coerceIn(0, totalSec)
+                                IslandServiceBridge.dispatchMediaSeekToFraction(finalFrac)
+                            },
+                            onDragCancel = {
+                                isScrubbing = false
+                            }
+                        )
+                    }
                     .drawWithCache {
-                        val trackCorner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
+                        val trackHeightPx = 5.dp.toPx()
+                        val trackCorner = CornerRadius(trackHeightPx * 0.5f, trackHeightPx * 0.5f)
+                        val thumbRadiusPx = 5.5.dp.toPx()
                         val trackColor = ObsidianColors.SurfaceContainerHighest
                         val activeFillColor = ObsidianColors.PrimaryContainer
                         onDrawBehind {
-                            val ignoredTick = drawTickState.floatValue
-                            val liveFraction = if (ignoredTick >= 0f) {
-                                timelineAnchor.computeProgressFraction()
+                            val liveFraction = if (isScrubbing) {
+                                scrubFractionState.floatValue
                             } else {
-                                0f
-                            }
+                                val tick = drawTickState.floatValue
+                                if (tick >= 0f) timelineAnchor.computeProgressFraction() else 0f
+                            }.coerceIn(0f, 1f)
+
+                            val centerY = size.height * 0.5f
+                            val topY = centerY - trackHeightPx * 0.5f
+
                             drawRoundRect(
                                 color = trackColor,
+                                topLeft = Offset(0f, topY),
+                                size = Size(size.width, trackHeightPx),
                                 cornerRadius = trackCorner
                             )
                             val fillW = (size.width * liveFraction).coerceIn(0f, size.width)
                             if (fillW > 0f) {
                                 drawRoundRect(
                                     color = activeFillColor,
-                                    size = Size(fillW, size.height),
+                                    topLeft = Offset(0f, topY),
+                                    size = Size(fillW, trackHeightPx),
                                     cornerRadius = trackCorner
                                 )
                             }
+                            val thumbX = fillW.coerceIn(thumbRadiusPx, (size.width - thumbRadiusPx).coerceAtLeast(thumbRadiusPx))
+                            drawCircle(
+                                color = Color.White,
+                                radius = if (isScrubbing) thumbRadiusPx * 1.2f else thumbRadiusPx,
+                                center = Offset(thumbX, centerY)
+                            )
                         }
                     }
             )
@@ -390,32 +530,19 @@ internal fun ExpandedMediaCard(
                 )
             }
 
-            // Sağ: Multi-session Pager Dots Pill
-            Row(
+            // Sağ: Canlı Ses Dalgası (Audio Equalizer Waveform) Rozeti
+            Box(
                 modifier = Modifier
                     .clip(ObsidianRadius.ShapeFullCapsule)
                     .background(ObsidianColors.SurfaceContainerHigh)
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeFullCapsule)
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(ObsidianColors.PrimaryContainer)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(4.dp)
-                        .clip(CircleShape)
-                        .background(ObsidianColors.Outline)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(4.dp)
-                        .clip(CircleShape)
-                        .background(ObsidianColors.Outline)
+                DynamicColorAudioWaveform(
+                    accentColor = media.accentColor,
+                    isPlaying = media.isPlaying,
+                    modifier = Modifier.size(width = 20.dp, height = 14.dp)
                 )
             }
         }
@@ -607,18 +734,24 @@ internal fun ExpandedIncomingCallCard(
     call: IslandPayload.IncomingCall,
     orchestrator: IslandEventOrchestrator
 ) {
+    val context = LocalContext.current
+
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Üst Satır: Uygulama Başlığı ve Canlı Ses Dalgası
+        // Üst Satır: Uygulama Başlığı / Çağrı Durumu ve Canlı Ses Dalgası
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "${call.appName} • Gelen Arama",
+                text = when {
+                    call.isOngoing && call.isSpeakerphoneOn -> "${call.appName} • Hoparlör Açık"
+                    call.isOngoing -> "${call.appName} • Aktif Görüşme"
+                    else -> "${call.appName} • Gelen Arama"
+                },
                 color = ObsidianColors.OnSurfaceVariant,
                 style = ObsidianTypography.LabelMd
             )
@@ -629,14 +762,22 @@ internal fun ExpandedIncomingCallCard(
             )
         }
 
-        // Ana Satır: Solda #00F5A0 Halka Avatar & Arayan Bilgisi, Sağda Mute / End / Accept
+        // Ana Satır: Solda #00F5A0 Halka Avatar & Arayan Bilgisi, Sağda Hoparlör / Reddet / Yanıtla
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .pointerInput(call.id, call.contentIntent) {
+                        detectTapGestures(
+                            onTap = {
+                                IslandServiceBridge.dispatchOpenCallApp(context, call)
+                            }
+                        )
+                    },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -668,54 +809,81 @@ internal fun ExpandedIncomingCallCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "${call.appName} Audio • 01:24",
-                        color = ObsidianColors.PrimaryContainer,
-                        style = ObsidianTypography.LabelSmTabular,
-                        maxLines = 1
-                    )
+                    if (call.isOngoing) {
+                        OngoingCallDurationText(call = call)
+                    } else {
+                        Text(
+                            text = call.statusText.ifBlank { "Gelen Arama • Çalıyor..." },
+                            color = ObsidianColors.PrimaryContainer,
+                            style = ObsidianTypography.LabelSmTabular,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            // Sağda Mute + Kırmızı Reddet + Yeşil Kabul Yuvarlak Aksiyon Butonları
+            // Sağda Hoparlör Açık Yanıtla + Kırmızı Reddet + Yeşil Normal Yanıtla Yuvarlak Aksiyon Butonları
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Mute / Küçült
+                // Hoparlör Açık Yanıtla (Ringing) / Hoparlör Aç-Kapat (Ongoing)
                 CallCircleActionButton(
-                    backgroundColor = ObsidianColors.SurfaceContainerLow,
-                    iconTint = ObsidianColors.OnSurface,
-                    symbol = ObsidianSymbol.MIC_OFF,
-                    size = 36.dp,
-                    onClick = { orchestrator.collapseToCompact() }
+                    backgroundColor = if (call.isSpeakerphoneOn) {
+                        ObsidianColors.PrimaryContainer
+                    } else {
+                        ObsidianColors.SurfaceContainerHighest
+                    },
+                    iconTint = if (call.isSpeakerphoneOn) {
+                        ObsidianColors.OnPrimaryContainer
+                    } else {
+                        ObsidianColors.OnSurface
+                    },
+                    symbol = ObsidianSymbol.VOLUME_UP,
+                    size = 40.dp,
+                    onClick = {
+                        if (call.isOngoing) {
+                            IslandServiceBridge.dispatchToggleCallSpeakerphone(context, call)
+                        } else {
+                            IslandServiceBridge.dispatchAnswerCall(
+                                context = context,
+                                call = call,
+                                enableSpeakerphone = true
+                            )
+                        }
+                    }
                 )
 
-                // Kırmızı Reddet (End Call)
+                // Kırmızı Reddet / Aramayı Sonlandır (End Call)
                 CallCircleActionButton(
                     backgroundColor = ObsidianColors.ErrorContainer,
                     iconTint = ObsidianColors.OnErrorContainer,
                     symbol = ObsidianSymbol.CALL_END,
                     size = 40.dp,
                     onClick = {
-                        runCatching { call.declineIntent?.send() }
-                        orchestrator.updateCall(null)
+                        IslandServiceBridge.dispatchDeclineOrEndCall(context, call)
                     }
                 )
 
-                // Yeşil Kabul (Answer Call)
-                CallCircleActionButton(
-                    backgroundColor = ObsidianColors.PrimaryContainer,
-                    iconTint = ObsidianColors.OnPrimaryContainer,
-                    symbol = ObsidianSymbol.CALL,
-                    size = 40.dp,
-                    onClick = {
-                        runCatching { call.acceptIntent?.send() }
-                        orchestrator.collapseToCompact()
-                    }
-                )
+                // Yeşil Normal Yanıtla (Yalnızca arama henüz yanıtlanmamışken gösterilir)
+                if (!call.isOngoing) {
+                    CallCircleActionButton(
+                        backgroundColor = ObsidianColors.PrimaryContainer,
+                        iconTint = ObsidianColors.OnPrimaryContainer,
+                        symbol = ObsidianSymbol.CALL,
+                        size = 40.dp,
+                        onClick = {
+                            IslandServiceBridge.dispatchAnswerCall(
+                                context = context,
+                                call = call,
+                                enableSpeakerphone = false
+                            )
+                        }
+                    )
+                }
             }
         }
 
@@ -726,18 +894,61 @@ internal fun ExpandedIncomingCallCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Kapsüle küçültmek için dışarı dokunun",
+                text = if (!call.isOngoing) {
+                    "Hoparlörle veya normal yanıtlayın"
+                } else {
+                    "Kapsüle küçültmek için dışarı dokunun"
+                },
                 color = ObsidianColors.Outline,
-                style = ObsidianTypography.LabelSm
+                style = ObsidianTypography.LabelSm,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             SmallActionPill(
-                label = "Sessize Al",
+                label = if (!call.isOngoing) "Sessize Al" else "Küçült",
                 color = ObsidianColors.SurfaceContainerLow,
                 textColor = ObsidianColors.OnSurfaceVariant,
-                onClick = { orchestrator.collapseToCompact() }
+                onClick = {
+                    if (!call.isOngoing) {
+                        IslandServiceBridge.dispatchSilenceCallRinger(context)
+                    } else {
+                        orchestrator.collapseToCompact()
+                    }
+                }
             )
         }
     }
+}
+
+@Composable
+private fun OngoingCallDurationText(call: IslandPayload.IncomingCall) {
+    val anchorEpoch = remember(call.id, call.callStartEpochMillis) {
+        call.callStartEpochMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+    }
+    val elapsedSecState = remember(anchorEpoch) {
+        mutableLongStateOf(((System.currentTimeMillis() - anchorEpoch).coerceAtLeast(0L)) / 1000L)
+    }
+
+    LaunchedEffect(anchorEpoch) {
+        while (isActive) {
+            elapsedSecState.longValue =
+                ((System.currentTimeMillis() - anchorEpoch).coerceAtLeast(0L)) / 1000L
+            delay(1000L)
+        }
+    }
+
+    val totalSeconds = elapsedSecState.longValue
+    val mins = totalSeconds / 60L
+    val secs = totalSeconds % 60L
+    val prefix = call.statusText.ifBlank { "Görüşme Aktif" }
+
+    Text(
+        text = "%s • %02d:%02d".format(prefix, mins, secs),
+        color = ObsidianColors.PrimaryContainer,
+        style = ObsidianTypography.LabelSmTabular,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
 }
 
 @Composable
@@ -748,20 +959,21 @@ private fun CallCircleActionButton(
     size: androidx.compose.ui.unit.Dp,
     onClick: () -> Unit
 ) {
+    val currentOnClick by rememberUpdatedState(onClick)
     Box(
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
             .background(backgroundColor)
             .pointerInput(symbol) {
-                detectTapGestures(onTap = { onClick() })
+                detectTapGestures(onTap = { currentOnClick() })
             },
         contentAlignment = Alignment.Center
     ) {
         ObsidianSymbolGlyph(
             symbol = symbol,
             tint = iconTint,
-            size = 18.dp
+            size = 20.dp
         )
     }
 }
@@ -1210,8 +1422,22 @@ internal fun ExpandedTransientAlertCard(
     }
 
     // Diğer Transient Sistem Uyarıları (OTP, Turbo Şarj, Buds Pro, Sessiz Mod, NFC)
+    val context = LocalContext.current
+    val isCopyableOtp = !alert.copyableText.isNullOrBlank()
     Row(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(alert.id, alert.copyableText) {
+                detectTapGestures(
+                    onTap = {
+                        if (isCopyableOtp) {
+                            IslandServiceBridge.copyOtpToClipboard(context, alert)
+                        } else {
+                            orchestrator.collapseToCompact()
+                        }
+                    }
+                )
+            },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1241,16 +1467,35 @@ internal fun ExpandedTransientAlertCard(
 
         Spacer(modifier = Modifier.width(8.dp))
 
-        Box(
+        Row(
             modifier = Modifier
                 .clip(ObsidianRadius.ShapeFullCapsule)
                 .background(ObsidianColors.SurfaceContainerLow)
-                .border(1.dp, alert.accentColor.copy(alpha = 0.35f), ObsidianRadius.ShapeFullCapsule)
-                .pointerInput(Unit) { detectTapGestures(onTap = { orchestrator.collapseToCompact() }) }
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .border(1.dp, alert.accentColor.copy(alpha = 0.45f), ObsidianRadius.ShapeFullCapsule)
+                .pointerInput(alert.id, alert.copyableText) {
+                    detectTapGestures(
+                        onTap = {
+                            if (isCopyableOtp) {
+                                IslandServiceBridge.copyOtpToClipboard(context, alert)
+                            } else {
+                                orchestrator.collapseToCompact()
+                            }
+                        }
+                    )
+                }
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            if (isCopyableOtp) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.CONTENT_COPY,
+                    tint = alert.accentColor,
+                    size = 15.dp
+                )
+            }
             Text(
-                text = alert.badgeText,
+                text = if (isCopyableOtp) "Kopyala: ${alert.badgeText}" else alert.badgeText,
                 color = alert.accentColor,
                 style = ObsidianTypography.LabelLgTabular
             )
@@ -1553,12 +1798,13 @@ internal fun SmallActionPill(
     textColor: Color,
     onClick: () -> Unit
 ) {
+    val currentOnClick by rememberUpdatedState(onClick)
     Box(
         modifier = Modifier
             .clip(ObsidianRadius.ShapeFullCapsule)
             .background(color)
             .pointerInput(label) {
-                detectTapGestures(onTap = { onClick() })
+                detectTapGestures(onTap = { currentOnClick() })
             }
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {

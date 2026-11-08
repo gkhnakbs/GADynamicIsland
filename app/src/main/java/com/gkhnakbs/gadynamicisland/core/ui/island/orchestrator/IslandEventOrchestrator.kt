@@ -30,11 +30,11 @@ enum class IslandPriority(val weight: Int) {
     NOTCH_SHELF(15)
 }
 
-enum class WindowBoundsProfile {
-    ZERO_HIDDEN,
-    COMPACT_PILL,
-    SPLIT_METABALL,
-    EXPANDED_CARD
+enum class WindowBoundsProfile(val rank: Int) {
+    ZERO_HIDDEN(0),
+    COMPACT_PILL(1),
+    SPLIT_METABALL(2),
+    EXPANDED_CARD(3)
 }
 
 @Immutable
@@ -56,9 +56,14 @@ sealed interface IslandPayload {
         override val id: String,
         val callerName: String,
         val appName: String,
+        val statusText: String = "Gelen Arama • Çalıyor...",
+        val isOngoing: Boolean = false,
+        val isSpeakerphoneOn: Boolean = false,
+        val callStartEpochMillis: Long = 0L,
         val avatar: ImageBitmap? = null,
         val acceptIntent: PendingIntent? = null,
         val declineIntent: PendingIntent? = null,
+        val contentIntent: PendingIntent? = null,
         override val priority: IslandPriority = IslandPriority.CRITICAL_CALL,
         override val accentColor: Color = ObsidianColors.AccentEmerald,
         override val autoExpandOnArrival: Boolean = true
@@ -72,6 +77,7 @@ sealed interface IslandPayload {
         val badgeText: String,
         val icon: ImageBitmap? = null,
         val durationMillis: Long = 3500L,
+        val copyableText: String? = null,
         override val priority: IslandPriority = IslandPriority.TRANSIENT_ALERT,
         override val accentColor: Color = ObsidianColors.AccentEmerald,
         override val autoExpandOnArrival: Boolean = false
@@ -131,6 +137,7 @@ sealed interface IslandPayload {
         val anchorPositionMs: Long = 0L,
         val durationMs: Long = 0L,
         val playbackSpeed: Float = 1f,
+        val lyricsLine: String? = null,
         override val priority: IslandPriority = IslandPriority.MEDIA_PLAYBACK,
         override val accentColor: Color = ObsidianColors.AccentCyan,
         override val autoExpandOnArrival: Boolean = false
@@ -202,16 +209,53 @@ class IslandEventOrchestrator(
         val requiresKeyboardFocus: Boolean = false,
         val isSplitSwapped: Boolean = false,
         val dismissedIds: Set<String> = emptySet(),
-        val holdExpandedBoundsForCollapseAnim: Boolean = false,
+        val boundsHoldTick: Long = 0L,
         val forceHiddenBySystem: Boolean = false // Yatay ekran (Landscape) veya tam ekran oyun modu
     )
 
     private val controlState = MutableStateFlow(ControlState())
+    private val _windowBoundsProfile = MutableStateFlow(WindowBoundsProfile.ZERO_HIDDEN)
+    val windowBoundsProfile: StateFlow<WindowBoundsProfile> = _windowBoundsProfile
+
     private var transientJob: Job? = null
     private var watchdogJob: Job? = null
     private var shrinkBoundsDelayJob: Job? = null
     @Volatile
+    private var lastIntrinsicProfile: WindowBoundsProfile = WindowBoundsProfile.ZERO_HIDDEN
+    @Volatile
+    private var heldProfileFloor: WindowBoundsProfile? = null
+    @Volatile
     private var lastOutsideCollapseRealtimeMs: Long = 0L
+
+    private fun resolveEffectiveBounds(intrinsicProfile: WindowBoundsProfile): WindowBoundsProfile {
+        val prevIntrinsic = lastIntrinsicProfile
+        lastIntrinsicProfile = intrinsicProfile
+
+        if (intrinsicProfile.rank < prevIntrinsic.rank) {
+            val existingFloor = heldProfileFloor
+            if (existingFloor == null || prevIntrinsic.rank > existingFloor.rank) {
+                heldProfileFloor = prevIntrinsic
+            }
+            shrinkBoundsDelayJob?.cancel()
+            shrinkBoundsDelayJob = scope.launch {
+                delay(COLLAPSE_WINDOW_HOLD_DELAY_MS)
+                heldProfileFloor = null
+                controlState.update { it.copy(boundsHoldTick = it.boundsHoldTick + 1L) }
+            }
+        } else if (intrinsicProfile.rank >= (heldProfileFloor?.rank ?: 0)) {
+            shrinkBoundsDelayJob?.cancel()
+            heldProfileFloor = null
+        }
+
+        val floor = heldProfileFloor
+        val effective = if (floor != null && floor.rank > intrinsicProfile.rank) {
+            floor
+        } else {
+            intrinsicProfile
+        }
+        _windowBoundsProfile.value = effective
+        return effective
+    }
 
     val uiState: StateFlow<IslandUiState> = combine(
         callFlow,
@@ -232,19 +276,22 @@ class IslandEventOrchestrator(
         val shelf = values[6] as IslandPayload.NotchShelf?
         val ctrl = values[7] as ControlState
 
-        if (ctrl.forceHiddenBySystem) return@combine IslandUiState.Hidden
+        if (ctrl.forceHiddenBySystem) {
+            shrinkBoundsDelayJob?.cancel()
+            heldProfileFloor = null
+            lastIntrinsicProfile = WindowBoundsProfile.ZERO_HIDDEN
+            _windowBoundsProfile.value = WindowBoundsProfile.ZERO_HIDDEN
+            return@combine IslandUiState.Hidden
+        }
 
         // 1. Kritik Arama Kontrolü
         if (call != null && call.id !in ctrl.dismissedIds) {
             val minimized = ctrl.expandedId == "MIN_${call.id}"
             return@combine if (!minimized && (call.autoExpandOnArrival || ctrl.expandedId == call.id)) {
+                resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
                 IslandUiState.Expanded(call, requiresKeyboardFocus = ctrl.requiresKeyboardFocus)
             } else {
-                val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
-                    WindowBoundsProfile.EXPANDED_CARD
-                } else {
-                    WindowBoundsProfile.COMPACT_PILL
-                }
+                val bounds = resolveEffectiveBounds(WindowBoundsProfile.COMPACT_PILL)
                 IslandUiState.Compact(call, windowProfile = bounds)
             }
         }
@@ -252,19 +299,17 @@ class IslandEventOrchestrator(
         // 2. Geçici Sistem Uyarısı (3.5 sn Preemption)
         if (transient != null && transient.id !in ctrl.dismissedIds) {
             return@combine if (ctrl.expandedId == transient.id) {
+                resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
                 IslandUiState.Expanded(transient, requiresKeyboardFocus = ctrl.requiresKeyboardFocus)
             } else {
-                val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
-                    WindowBoundsProfile.EXPANDED_CARD
-                } else {
-                    WindowBoundsProfile.COMPACT_PILL
-                }
+                val bounds = resolveEffectiveBounds(WindowBoundsProfile.COMPACT_PILL)
                 IslandUiState.Compact(transient, isTransient = true, windowProfile = bounds)
             }
         }
 
         // 3. Global Sürükle-Bırak (Notch Shelf Drag IN algılandığında otomatik genişleme)
         if (shelf != null && shelf.isDragOverActive) {
+            resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
             return@combine IslandUiState.Expanded(shelf, requiresKeyboardFocus = false)
         }
 
@@ -273,11 +318,15 @@ class IslandEventOrchestrator(
             .filter { it.id !in ctrl.dismissedIds }
             .sortedByDescending { it.priority.weight }
 
-        if (activeList.isEmpty()) return@combine IslandUiState.Hidden
+        if (activeList.isEmpty()) {
+            resolveEffectiveBounds(WindowBoundsProfile.ZERO_HIDDEN)
+            return@combine IslandUiState.Hidden
+        }
 
         // 5. Kullanıcı Tarafından Genişletilmiş (Expanded) Görev Varsa
         if (ctrl.expandedId != null) {
             activeList.find { it.id == ctrl.expandedId }?.let { target ->
+                resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
                 return@combine IslandUiState.Expanded(
                     payload = target,
                     requiresKeyboardFocus = ctrl.requiresKeyboardFocus
@@ -292,28 +341,42 @@ class IslandEventOrchestrator(
             } else {
                 activeList[0] to activeList[1]
             }
-            val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
-                WindowBoundsProfile.EXPANDED_CARD
-            } else {
-                WindowBoundsProfile.SPLIT_METABALL
-            }
+            val bounds = resolveEffectiveBounds(WindowBoundsProfile.SPLIT_METABALL)
             return@combine IslandUiState.Split(primary, secondary, bounds)
         }
 
         // 7. Tek Aktif Görev -> COMPACT PILL
-        val bounds = if (ctrl.holdExpandedBoundsForCollapseAnim) {
-            WindowBoundsProfile.EXPANDED_CARD
-        } else {
-            WindowBoundsProfile.COMPACT_PILL
-        }
+        val bounds = resolveEffectiveBounds(WindowBoundsProfile.COMPACT_PILL)
         IslandUiState.Compact(activeList.first(), windowProfile = bounds)
     }
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, IslandUiState.Hidden)
 
     fun updateCall(call: IslandPayload.IncomingCall?) {
+        val prev = callFlow.value
         callFlow.value = call
+        if (call == null) {
+            controlState.update { state ->
+                val shouldClearExpanded = prev != null &&
+                    (state.expandedId == prev.id || state.expandedId == "MIN_${prev.id}")
+                state.copy(
+                    expandedId = if (shouldClearExpanded) null else state.expandedId,
+                    requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus
+                )
+            }
+        } else if (!call.isOngoing && (prev == null || prev.id != call.id || prev.isOngoing)) {
+            // Yeni gelen (henüz yanıtlanmamış) aramalarda önceki çağrıdan kalan MIN_ veya dismissed durumunu sıfırla
+            controlState.update { state ->
+                state.copy(
+                    expandedId = if (state.expandedId == "MIN_${call.id}") null else state.expandedId,
+                    dismissedIds = state.dismissedIds - call.id
+                )
+            }
+        }
     }
+
+    val currentCall: IslandPayload.IncomingCall?
+        get() = callFlow.value
 
     fun updateNavigation(nav: IslandPayload.Navigation?) {
         navigationFlow.value = nav
@@ -331,6 +394,9 @@ class IslandEventOrchestrator(
         mediaFlow.value = media
     }
 
+    val currentMedia: IslandPayload.Media?
+        get() = mediaFlow.value
+
     fun updateShelf(shelf: IslandPayload.NotchShelf?) {
         shelfFlow.value = shelf
     }
@@ -344,17 +410,31 @@ class IslandEventOrchestrator(
         }
     }
 
+    fun dismissTransientAlertAfterDelay(delayMs: Long = 1000L) {
+        transientJob?.cancel()
+        watchdogJob?.cancel()
+        transientJob = scope.launch {
+            delay(delayMs)
+            collapseToCompact()
+            delay(320L)
+            transientFlow.value = null
+        }
+    }
+
     fun expandPayload(id: String, requiresKeyboardFocus: Boolean = false) {
-        val now = SystemClock.elapsedRealtime()
+        val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
         if (lastOutsideCollapseRealtimeMs > 0L && now - lastOutsideCollapseRealtimeMs < OUTSIDE_TOUCH_GUARD_MS) {
             return
         }
         shrinkBoundsDelayJob?.cancel()
+        heldProfileFloor = null
+        if (transientFlow.value?.id == id) {
+            transientJob?.cancel()
+        }
         controlState.update {
             it.copy(
                 expandedId = id,
-                requiresKeyboardFocus = requiresKeyboardFocus,
-                holdExpandedBoundsForCollapseAnim = false
+                requiresKeyboardFocus = requiresKeyboardFocus
             )
         }
         restartWatchdog()
@@ -369,10 +449,18 @@ class IslandEventOrchestrator(
         if (currentUi !is IslandUiState.Expanded) return
 
         if (fromOutsideTouch) {
-            lastOutsideCollapseRealtimeMs = SystemClock.elapsedRealtime()
+            lastOutsideCollapseRealtimeMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
         }
 
         watchdogJob?.cancel()
+        val activeTransient = transientFlow.value
+        if (activeTransient != null && currentUi.payload.id == activeTransient.id) {
+            transientJob?.cancel()
+            transientJob = scope.launch {
+                delay(2200L)
+                transientFlow.compareAndSet(activeTransient, null)
+            }
+        }
         val activeCall = callFlow.value
         controlState.update {
             it.copy(
@@ -381,14 +469,8 @@ class IslandEventOrchestrator(
                 } else {
                     null
                 },
-                requiresKeyboardFocus = false,
-                holdExpandedBoundsForCollapseAnim = true
+                requiresKeyboardFocus = false
             )
-        }
-        shrinkBoundsDelayJob?.cancel()
-        shrinkBoundsDelayJob = scope.launch {
-            delay(COLLAPSE_WINDOW_HOLD_DELAY_MS) // Spring kapanma animasyonu tamamlanana kadar pencereyi daraltma
-            controlState.update { it.copy(holdExpandedBoundsForCollapseAnim = false) }
         }
     }
 
@@ -425,10 +507,34 @@ class IslandEventOrchestrator(
         }
     }
 
+    private fun isDemoPayloadId(id: String): Boolean {
+        return id.startsWith("spec_") || id.startsWith("state0")
+    }
+
+    /**
+     * MainActivity arka plana geçtiğinde (ON_STOP) yalnızca vitrin/simülasyon kartlarına ait
+     * sahte (demo) durumları temizler; gerçek Spotify/Bildirim/Fener durumlarına dokunmaz.
+     */
+    fun clearDemoPayloads() {
+        watchdogJob?.cancel()
+        if (callFlow.value?.let { isDemoPayloadId(it.id) } == true) callFlow.value = null
+        if (transientFlow.value?.let { isDemoPayloadId(it.id) } == true) transientFlow.value = null
+        if (navigationFlow.value?.let { isDemoPayloadId(it.id) } == true) navigationFlow.value = null
+        if (timerFlow.value?.let { isDemoPayloadId(it.id) } == true) timerFlow.value = null
+        if (deliveryFlow.value?.let { isDemoPayloadId(it.id) } == true) deliveryFlow.value = null
+        if (mediaFlow.value?.let { isDemoPayloadId(it.id) } == true) mediaFlow.value = null
+        if (shelfFlow.value?.let { isDemoPayloadId(it.id) } == true) shelfFlow.value = null
+        controlState.update {
+            it.copy(
+                expandedId = null,
+                requiresKeyboardFocus = false
+            )
+        }
+    }
+
     fun clearAll() {
         transientJob?.cancel()
         watchdogJob?.cancel()
-        shrinkBoundsDelayJob?.cancel()
         lastOutsideCollapseRealtimeMs = 0L
         callFlow.value = null
         transientFlow.value = null
@@ -437,7 +543,12 @@ class IslandEventOrchestrator(
         deliveryFlow.value = null
         mediaFlow.value = null
         shelfFlow.value = null
-        controlState.value = ControlState(forceHiddenBySystem = controlState.value.forceHiddenBySystem)
+        controlState.update {
+            ControlState(
+                boundsHoldTick = it.boundsHoldTick,
+                forceHiddenBySystem = it.forceHiddenBySystem
+            )
+        }
     }
 
     private fun restartWatchdog(timeoutMs: Long = EXPANDED_WATCHDOG_TIMEOUT_MS) {

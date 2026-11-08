@@ -139,12 +139,14 @@ class IslandAccessibilityService : AccessibilityService() {
 
     private fun observeWindowProfileChanges() {
         serviceScope.launch {
-            orchestrator.uiState
-                .map { state ->
-                    val needsKeyboard = (state as? IslandUiState.Expanded)
-                        ?.requiresKeyboardFocus == true
-                    state.windowProfile to needsKeyboard
-                }
+            combine(
+                orchestrator.windowBoundsProfile,
+                orchestrator.uiState
+            ) { profile, state ->
+                val needsKeyboard = (state as? IslandUiState.Expanded)
+                    ?.requiresKeyboardFocus == true
+                profile to needsKeyboard
+            }
                 .distinctUntilChanged()
                 .collect { (profile, needsKeyboard) ->
                     windowController.applyBoundsProfile(

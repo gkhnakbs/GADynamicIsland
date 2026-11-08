@@ -312,13 +312,63 @@ private fun buildSymbolPaths(
             secondary.lineTo(w * 0.80f, h * 0.56f)
         }
 
+        ObsidianSymbol.CALL -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            primary.moveTo(6.62f * sx, 10.79f * sy)
+            primary.cubicTo(8.06f * sx, 13.62f * sy, 10.38f * sx, 15.93f * sy, 13.21f * sx, 17.38f * sy)
+            primary.lineTo(15.41f * sx, 15.18f * sy)
+            primary.cubicTo(15.68f * sx, 14.91f * sy, 16.08f * sx, 14.82f * sy, 16.43f * sx, 14.94f * sy)
+            primary.cubicTo(17.55f * sx, 15.31f * sy, 18.76f * sx, 15.51f * sy, 20.00f * sx, 15.51f * sy)
+            primary.cubicTo(20.55f * sx, 15.51f * sy, 21.00f * sx, 15.96f * sy, 21.00f * sx, 16.51f * sy)
+            primary.lineTo(21.00f * sx, 20.00f * sy)
+            primary.cubicTo(21.00f * sx, 20.55f * sy, 20.55f * sx, 21.00f * sy, 20.00f * sx, 21.00f * sy)
+            primary.cubicTo(10.61f * sx, 21.00f * sy, 3.00f * sx, 13.39f * sy, 3.00f * sx, 4.00f * sy)
+            primary.cubicTo(3.00f * sx, 3.45f * sy, 3.45f * sx, 3.00f * sy, 4.00f * sx, 3.00f * sy)
+            primary.lineTo(7.50f * sx, 3.00f * sy)
+            primary.cubicTo(8.05f * sx, 3.00f * sy, 8.50f * sx, 3.45f * sy, 8.50f * sx, 4.00f * sy)
+            primary.cubicTo(8.50f * sx, 5.25f * sy, 8.70f * sx, 6.45f * sy, 9.07f * sx, 7.57f * sy)
+            primary.cubicTo(9.18f * sx, 7.92f * sy, 9.10f * sx, 8.31f * sy, 8.82f * sx, 8.59f * sy)
+            primary.lineTo(6.62f * sx, 10.79f * sy)
+            primary.close()
+        }
+
+        ObsidianSymbol.CALL_END -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            primary.moveTo(12.00f * sx, 9.00f * sy)
+            primary.cubicTo(10.40f * sx, 9.00f * sy, 8.85f * sx, 9.25f * sy, 7.40f * sx, 9.72f * sy)
+            primary.lineTo(7.40f * sx, 12.82f * sy)
+            primary.cubicTo(7.40f * sx, 13.21f * sy, 7.17f * sx, 13.56f * sy, 6.84f * sx, 13.72f * sy)
+            primary.cubicTo(5.86f * sx, 14.21f * sy, 4.97f * sx, 14.84f * sy, 4.18f * sx, 15.57f * sy)
+            primary.cubicTo(4.00f * sx, 15.75f * sy, 3.75f * sx, 15.85f * sy, 3.48f * sx, 15.85f * sy)
+            primary.cubicTo(3.20f * sx, 15.85f * sy, 2.95f * sx, 15.74f * sy, 2.77f * sx, 15.56f * sy)
+            primary.lineTo(0.80f * sx, 13.58f * sy)
+            primary.cubicTo(0.62f * sx, 13.41f * sy, 0.51f * sx, 13.16f * sy, 0.51f * sx, 12.88f * sy)
+            primary.cubicTo(0.51f * sx, 12.60f * sy, 0.62f * sx, 12.35f * sy, 0.80f * sx, 12.17f * sy)
+            primary.cubicTo(3.76f * sx, 9.35f * sy, 7.68f * sx, 7.60f * sy, 12.00f * sx, 7.60f * sy)
+            primary.cubicTo(16.32f * sx, 7.60f * sy, 20.24f * sx, 9.35f * sy, 23.20f * sx, 12.17f * sy)
+            primary.cubicTo(23.38f * sx, 12.35f * sy, 23.49f * sx, 12.60f * sy, 23.49f * sx, 12.88f * sy)
+            primary.cubicTo(23.49f * sx, 13.16f * sy, 23.38f * sx, 13.41f * sy, 23.20f * sx, 13.59f * sy)
+            primary.lineTo(21.23f * sx, 15.57f * sy)
+            primary.cubicTo(21.05f * sx, 15.75f * sy, 20.80f * sx, 15.86f * sy, 20.52f * sx, 15.86f * sy)
+            primary.cubicTo(20.25f * sx, 15.86f * sy, 20.00f * sx, 15.75f * sy, 19.82f * sx, 15.58f * sy)
+            primary.cubicTo(19.03f * sx, 14.84f * sy, 18.13f * sx, 14.22f * sy, 17.15f * sx, 13.73f * sy)
+            primary.cubicTo(16.82f * sx, 13.57f * sy, 16.59f * sx, 13.23f * sy, 16.59f * sx, 12.83f * sy)
+            primary.lineTo(16.59f * sx, 9.73f * sy)
+            primary.cubicTo(15.15f * sx, 9.25f * sy, 13.60f * sx, 9.00f * sy, 12.00f * sx, 9.00f * sy)
+            primary.close()
+        }
+
         ObsidianSymbol.VOLUME_UP -> {
-            primary.moveTo(w * 0.18f, h * 0.40f)
-            primary.lineTo(w * 0.34f, h * 0.40f)
-            primary.lineTo(w * 0.52f, h * 0.24f)
-            primary.lineTo(w * 0.52f, h * 0.76f)
-            primary.lineTo(w * 0.34f, h * 0.60f)
-            primary.lineTo(w * 0.18f, h * 0.60f)
+            val sx = w / 24f
+            val sy = h / 24f
+            primary.moveTo(3.0f * sx, 9.0f * sy)
+            primary.lineTo(7.0f * sx, 9.0f * sy)
+            primary.lineTo(12.0f * sx, 4.0f * sy)
+            primary.lineTo(12.0f * sx, 20.0f * sy)
+            primary.lineTo(7.0f * sx, 15.0f * sy)
+            primary.lineTo(3.0f * sx, 15.0f * sy)
             primary.close()
         }
 
@@ -353,7 +403,9 @@ private fun DrawScope.drawCachedSymbol(
         ObsidianSymbol.NAVIGATION,
         ObsidianSymbol.SEND,
         ObsidianSymbol.FLASHLIGHT_ON,
-        ObsidianSymbol.BOLT -> {
+        ObsidianSymbol.BOLT,
+        ObsidianSymbol.CALL,
+        ObsidianSymbol.CALL_END -> {
             drawPath(path = primary, color = tint)
         }
 
@@ -464,30 +516,6 @@ private fun DrawScope.drawCachedSymbol(
                 style = stroke
             )
             drawLine(tint, Offset(w * 0.22f, h * 0.22f), Offset(w * 0.78f, h * 0.78f), strokePx, StrokeCap.Round)
-        }
-
-        ObsidianSymbol.CALL_END -> {
-            drawArc(
-                color = tint,
-                startAngle = 200f,
-                sweepAngle = 140f,
-                useCenter = false,
-                topLeft = Offset(w * 0.16f, h * 0.36f),
-                size = Size(w * 0.68f, h * 0.38f),
-                style = Stroke(width = strokePx * 1.35f, cap = StrokeCap.Round)
-            )
-        }
-
-        ObsidianSymbol.CALL -> {
-            drawArc(
-                color = tint,
-                startAngle = 120f,
-                sweepAngle = 130f,
-                useCenter = false,
-                topLeft = Offset(w * 0.24f, h * 0.22f),
-                size = Size(w * 0.54f, h * 0.56f),
-                style = Stroke(width = strokePx * 1.35f, cap = StrokeCap.Round)
-            )
         }
 
         ObsidianSymbol.WIDGETS -> {
@@ -682,8 +710,8 @@ private fun DrawScope.drawCachedSymbol(
                 startAngle = -45f,
                 sweepAngle = 90f,
                 useCenter = false,
-                topLeft = Offset(w * 0.44f, h * 0.34f),
-                size = Size(w * 0.26f, h * 0.32f),
+                topLeft = Offset(w * 0.28f, h * 0.31f),
+                size = Size(w * 0.38f, h * 0.38f),
                 style = stroke
             )
             drawArc(
@@ -691,8 +719,8 @@ private fun DrawScope.drawCachedSymbol(
                 startAngle = -50f,
                 sweepAngle = 100f,
                 useCenter = false,
-                topLeft = Offset(w * 0.42f, h * 0.22f),
-                size = Size(w * 0.42f, h * 0.56f),
+                topLeft = Offset(w * 0.14f, h * 0.17f),
+                size = Size(w * 0.66f, h * 0.66f),
                 style = stroke
             )
         }

@@ -1,7 +1,9 @@
 package com.gkhnakbs.gadynamicisland.core.ui.island.media
 
+import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -167,6 +169,90 @@ class IslandMediaControllerManager(
         if (controller != null) {
             controller.transportControls.skipToPrevious()
         }
+    }
+
+    override fun seekToFraction(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        val controller = primaryController
+        if (controller != null) {
+            val rawDuration = (controller.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L)
+                .coerceAtLeast(0L)
+            if (rawDuration > 0L) {
+                val targetPosMs = (rawDuration * clamped).toLong()
+                runCatching {
+                    controller.transportControls.seekTo(targetPosMs)
+                }
+                updateActiveMediaOptimisticSeek(targetPosMs, rawDuration, clamped)
+                return
+            }
+        }
+        val currentMedia = findCurrentMediaPayload() ?: return
+        val effectiveDuration = if (currentMedia.durationMs > 0L) currentMedia.durationMs else 230_000L
+        val targetPosMs = (effectiveDuration * clamped).toLong()
+        updateActiveMediaOptimisticSeek(targetPosMs, effectiveDuration, clamped)
+    }
+
+    override fun openSourceApp() {
+        val controller = primaryController ?: return
+        val sessionPi = controller.sessionActivity
+        if (sessionPi != null) {
+            val sent = runCatching {
+                val options = ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+                sessionPi.send(context, 0, null, null, null, null, options)
+                true
+            }.getOrElse {
+                runCatching {
+                    sessionPi.send()
+                    true
+                }.getOrDefault(false)
+            }
+            if (sent) return
+        }
+
+        val pkg = controller.packageName.orEmpty()
+        if (pkg.isNotBlank()) {
+            runCatching {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                if (launchIntent != null) {
+                    context.startActivity(launchIntent)
+                }
+            }
+        }
+    }
+
+    private fun findCurrentMediaPayload(): IslandPayload.Media? {
+        return when (val currentUi = orchestrator.uiState.value) {
+            is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Compact ->
+                currentUi.payload as? IslandPayload.Media
+            is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Expanded ->
+                currentUi.payload as? IslandPayload.Media
+            is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Split ->
+                (currentUi.primary as? IslandPayload.Media) ?: (currentUi.secondary as? IslandPayload.Media)
+            else -> null
+        }
+    }
+
+    private fun updateActiveMediaOptimisticSeek(
+        targetPosMs: Long,
+        durationMs: Long,
+        clampedFraction: Float
+    ) {
+        val currentMedia = findCurrentMediaPayload() ?: return
+        val now = SystemClock.elapsedRealtime()
+        orchestrator.updateMedia(
+            currentMedia.copy(
+                anchorPositionMs = targetPosMs,
+                timelineAnchorRealtimeMs = now,
+                durationMs = durationMs,
+                progressFraction = clampedFraction
+            )
+        )
     }
 
     private fun onSessionsUpdated(controllers: List<MediaController>) {

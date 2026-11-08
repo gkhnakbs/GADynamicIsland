@@ -110,17 +110,23 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
-    private val bluetoothPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { /* İzin verilmese bile HardwareTelemetryManager güvenli geri dönüş (fallback) kullanır */ }
+    private val runtimePermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { /* İzin verilmese bile servisler güvenli geri dönüş (fallback) kullanır */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            runCatching { bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT) }
+        val requiredPermissions = arrayOf(
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+            Manifest.permission.READ_PHONE_STATE
+        )
+        val missingPermissions = requiredPermissions.filter { perm ->
+            ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missingPermissions.isNotEmpty()) {
+            runCatching { runtimePermissionsLauncher.launch(missingPermissions.toTypedArray()) }
         }
         setContent {
             GADynamicIslandTheme {
@@ -170,9 +176,16 @@ fun IslandControlPanelScreen(
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                isServiceEnabledInSettings = IslandServiceBridge.isAccessibilityServiceEnabled(context)
-                isNotificationEnabledInSettings = IslandServiceBridge.isNotificationListenerEnabled(context)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isServiceEnabledInSettings = IslandServiceBridge.isAccessibilityServiceEnabled(context)
+                    isNotificationEnabledInSettings = IslandServiceBridge.isNotificationListenerEnabled(context)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    // Uygulamadan çıkıldığında test/vitrin kartlarını temizle ki gerçek ekranın üst kısmını bloklamasın
+                    orchestrator.clearDemoPayloads()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -185,9 +198,9 @@ fun IslandControlPanelScreen(
     var showCalibrationDrawer by remember { mutableStateOf(false) }
     var selectedBottomTab by remember { mutableIntStateOf(0) }
 
-    // İlk açılışta canlı ada önizlemesinin dolu görünmesi için varsayılan medya durumu
-    LaunchedEffect(Unit) {
-        if (orchestrator.uiState.value is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Hidden) {
+    // Yalnızca gerçek servis bağlı değilken (önizleme modunda) varsayılan demo medya durumunu yükle
+    LaunchedEffect(isServiceActive) {
+        if (!isServiceActive && orchestrator.uiState.value is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Hidden) {
             orchestrator.updateMedia(
                 IslandPayload.Media(
                     id = "spec_media_init",
@@ -195,6 +208,8 @@ fun IslandControlPanelScreen(
                     artistName = "The Weeknd & Daft Punk",
                     isPlaying = true,
                     progressFraction = 0.65f,
+                    timelineAnchorRealtimeMs = android.os.SystemClock.elapsedRealtime(),
+                    anchorPositionMs = (230_000L * 0.65f).toLong(),
                     durationMs = 230_000L,
                     packageName = "Buds Pro",
                     accentColor = ObsidianColors.PrimaryContainer
@@ -604,7 +619,7 @@ private fun HeroArchitectureHeaderSection(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(198.dp)
+                    .height(226.dp)
                     .clip(ObsidianRadius.ShapeBento20)
                     .background(ObsidianColors.SurfaceContainerLowest)
                     .drawBehind {
@@ -878,6 +893,8 @@ private fun MorphingPrimitivesSection(
                         artistName = "The Weeknd & Daft Punk",
                         isPlaying = true,
                         progressFraction = 0.65f,
+                        timelineAnchorRealtimeMs = android.os.SystemClock.elapsedRealtime(),
+                        anchorPositionMs = (230_000L * 0.65f).toLong(),
                         durationMs = 230_000L,
                         packageName = "Spotify",
                         audioOutputName = outputName,
@@ -1204,6 +1221,8 @@ private fun ProMediaSpecCard(
             artistName = "The Weeknd & Daft Punk",
             isPlaying = isPlaying,
             progressFraction = progress,
+            timelineAnchorRealtimeMs = android.os.SystemClock.elapsedRealtime(),
+            anchorPositionMs = (230_000L * progress).toLong(),
             durationMs = 230_000L,
             packageName = "Spotify",
             audioOutputName = outputName,
@@ -1502,28 +1521,19 @@ private fun ProMediaSpecCard(
                     }
                 }
 
-                // 3 Pager Indicator Dots
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                // Sağ: Canlı Ses Dalgası (Audio Equalizer Waveform) Rozeti
+                Box(
+                    modifier = Modifier
+                        .clip(ObsidianRadius.ShapeCapsule)
+                        .background(ObsidianColors.SurfaceContainerHigh)
+                        .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeCapsule)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(ObsidianColors.PrimaryContainer)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(ObsidianColors.SurfaceContainerHighest)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(ObsidianColors.SurfaceContainerHighest)
+                    DynamicColorAudioWaveform(
+                        accentColor = ObsidianColors.PrimaryContainer,
+                        isPlaying = isPlaying,
+                        modifier = Modifier.size(width = 20.dp, height = 14.dp)
                     )
                 }
             }
@@ -1817,13 +1827,16 @@ private fun MultiSegmentDeliverySpecCard(
 private fun ActiveVoipCallSpecCard(
     orchestrator: IslandEventOrchestrator
 ) {
-    var isMuted by remember { mutableStateOf(false) }
+    var isSpeakerOn by remember { mutableStateOf(false) }
 
     val syncCallToIsland = {
         val callPayload = IslandPayload.IncomingCall(
             id = "spec_call_card",
             callerName = "Ahmet Yılmaz",
-            appName = "WhatsApp Audio • 01:24",
+            appName = "Telefon",
+            statusText = "Gelen Arama • Çalıyor...",
+            isOngoing = false,
+            isSpeakerphoneOn = false,
             accentColor = ObsidianColors.PrimaryContainer
         )
         orchestrator.updateCall(callPayload)
@@ -1877,29 +1890,29 @@ private fun ActiveVoipCallSpecCard(
         ) {
             DynamicColorAudioWaveform(
                 accentColor = ObsidianColors.PrimaryContainer,
-                isPlaying = !isMuted,
+                isPlaying = true,
                 modifier = Modifier.size(width = 24.dp, height = 18.dp)
             )
 
-            // Mute Button
+            // Hoparlör Açık Yanıtlama / Hoparlör Butonu
             Box(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
                     .background(
-                        if (isMuted) {
-                            ObsidianColors.TertiaryFixedDim.copy(alpha = 0.24f)
+                        if (isSpeakerOn) {
+                            ObsidianColors.PrimaryContainer
                         } else {
                             ObsidianColors.SurfaceContainerHighest
                         }
                     )
-                    .clickable { isMuted = !isMuted },
+                    .clickable { isSpeakerOn = !isSpeakerOn },
                 contentAlignment = Alignment.Center
             ) {
                 ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.MIC_OFF,
-                    tint = if (isMuted) ObsidianColors.TertiaryFixedDim else ObsidianColors.OnSurface,
-                    size = 18.dp
+                    symbol = ObsidianSymbol.VOLUME_UP,
+                    tint = if (isSpeakerOn) ObsidianColors.OnPrimaryContainer else ObsidianColors.OnSurface,
+                    size = 20.dp
                 )
             }
 
@@ -1915,7 +1928,7 @@ private fun ActiveVoipCallSpecCard(
                 ObsidianSymbolGlyph(
                     symbol = ObsidianSymbol.CALL_END,
                     tint = ObsidianColors.VoidBase,
-                    size = 18.dp
+                    size = 20.dp
                 )
             }
         }
@@ -2768,10 +2781,12 @@ private fun TransientAlertsSection(
             onClick = {
                 orchestrator.postTransientAlert(
                     IslandPayload.TransientSystemAlert(
-                        id = "otp_alert_${System.currentTimeMillis()}",
+                        id = "spec_otp_alert_${System.currentTimeMillis()}",
                         title = "Garanti BBVA",
-                        subtitle = "Doğrulama kodu panoya kopyalandı",
+                        subtitle = "Doğrulama kodunu kopyalamak için dokunun",
                         badgeText = "482910",
+                        durationMillis = 10_000L,
+                        copyableText = "482910",
                         accentColor = ObsidianColors.SecondaryContainer
                     )
                 )

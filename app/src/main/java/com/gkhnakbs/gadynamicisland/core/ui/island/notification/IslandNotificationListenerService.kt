@@ -97,7 +97,11 @@ class IslandNotificationListenerService : NotificationListenerService() {
         val orchestrator = IslandServiceBridge.orchestrator
 
         when (slot) {
-            PayloadSlot.CALL -> orchestrator.updateCall(null)
+            PayloadSlot.CALL -> {
+                if (!activeKeySlotMap.containsValue(PayloadSlot.CALL)) {
+                    orchestrator.updateCall(null)
+                }
+            }
             PayloadSlot.NAVIGATION -> orchestrator.updateNavigation(null)
             PayloadSlot.TIMER -> orchestrator.updateTimer(null)
             PayloadSlot.DELIVERY -> orchestrator.updateDelivery(null)
@@ -113,7 +117,27 @@ class IslandNotificationListenerService : NotificationListenerService() {
         when (parsed) {
             is IslandPayload.IncomingCall -> {
                 activeKeySlotMap[key] = PayloadSlot.CALL
-                orchestrator.updateCall(parsed)
+                val existingCall = orchestrator.currentCall
+                val justTransitionedToOngoing = existingCall != null && !existingCall.isOngoing && parsed.isOngoing
+                val mergedCall = if (existingCall != null && parsed.isOngoing) {
+                    val startEpoch = when {
+                        justTransitionedToOngoing -> System.currentTimeMillis()
+                        existingCall.callStartEpochMillis > 0L -> existingCall.callStartEpochMillis
+                        else -> parsed.callStartEpochMillis
+                    }
+                    parsed.copy(
+                        isSpeakerphoneOn = existingCall.isSpeakerphoneOn,
+                        callStartEpochMillis = startEpoch,
+                        statusText = if (existingCall.isSpeakerphoneOn) "Hoparlör Açık" else parsed.statusText,
+                        autoExpandOnArrival = false
+                    )
+                } else {
+                    parsed
+                }
+                orchestrator.updateCall(mergedCall)
+                if (justTransitionedToOngoing) {
+                    orchestrator.collapseToCompact()
+                }
             }
 
             is IslandPayload.Navigation -> {
@@ -146,13 +170,24 @@ class IslandNotificationListenerService : NotificationListenerService() {
     internal fun computeContentSignature(notification: Notification): Int {
         val extras: Bundle = notification.extras ?: Bundle.EMPTY
         var hash = notification.category?.hashCode() ?: 0
+        hash = 31 * hash + (notification.tickerText?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_TITLE)?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_TEXT)?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(RichNotificationParser.KEY_SHORT_CRITICAL_TEXT)?.hashCode() ?: 0)
+        @Suppress("DEPRECATION")
+        val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        if (!messages.isNullOrEmpty()) {
+            val lastBundle = messages.lastOrNull() as? Bundle
+            hash = 31 * hash + (lastBundle?.getCharSequence("text")?.hashCode() ?: 0)
+            hash = 31 * hash + messages.size
+        }
         hash = 31 * hash + extras.getInt(Notification.EXTRA_PROGRESS, -1)
         hash = 31 * hash + extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1)
+        hash = 31 * hash + extras.getInt(Notification.EXTRA_CALL_TYPE, -1)
+        hash = 31 * hash + extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false).hashCode()
+        hash = 31 * hash + (notification.actions?.size ?: 0)
         hash = 31 * hash + notification.`when`.hashCode()
         return hash
     }

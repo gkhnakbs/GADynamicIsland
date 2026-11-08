@@ -3,10 +3,12 @@ package com.gkhnakbs.gadynamicisland.core.ui.island.core
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.view.Display
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.Lifecycle
@@ -18,11 +20,16 @@ import kotlin.math.roundToInt
 
 @Immutable
 data class CutoutGeometry(
-    val centerX: Int = 0, // Ekran ortasına göre X sapması (px)
-    val topY: Int = 0,    // Üst kenardan boşluk (px)
+    val centerX: Int = 0,                 // Ekran ortasına göre X sapması (px)
+    val topY: Int = 0,                    // Üst kenardan boşluk (px)
     val widthPx: Int = 96,
     val heightPx: Int = 96,
-    val widthDp: Float = 32f
+    val widthDp: Float = 32f,             // Kamera deliği genişliği (dp)
+    val compactHeightDp: Float = 38f,     // Cihazın statusBar ve kamera deliğine göre dinamik Compact yüksekliği (dp)
+    val compactWidthDp: Float = 184f,     // Cihaz ekran genişliğine göre orantılı Compact genişliği (dp)
+    val splitWidthDp: Float = 232f,       // Cihaz ekran genişliğine göre dinamik Split genişliği (dp)
+    val expandedWidthDp: Float = 364f,    // Tam ekran genişliği - yatay padding (fillMaxWidth + padding) (dp)
+    val statusBarClearanceDp: Float = 42f // Genişletilmiş kart içi üst kamera/statusBar boşluğu (dp)
 )
 
 /**
@@ -81,11 +88,8 @@ class IslandWindowController(
 
     companion object {
         private const val PRIVATE_FLAG_NO_MOVE_ANIMATION = 0x00000040
-        private const val COMPACT_WINDOW_WIDTH_DP = 176
-        private const val SPLIT_WINDOW_WIDTH_DP = 240
-        private const val EXPANDED_WINDOW_WIDTH_DP = 380
-        private const val COMPACT_WINDOW_HEIGHT_DP = 38
-        private const val EXPANDED_WINDOW_HEIGHT_DP = 196
+        private const val EXPANDED_HORIZONTAL_MARGIN_DP = 14f
+        private const val EXPANDED_BASE_WINDOW_HEIGHT_DP = 192
 
         private const val BASE_COMPACT_FLAGS =
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -97,6 +101,156 @@ class IslandWindowController(
         private const val BASE_EXPANDED_FLAGS =
             BASE_COMPACT_FLAGS or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+
+        /**
+         * Cihazın gerçek DisplayCutout (cutoutPath + boundingRectTop), WindowInsets.Type.statusBars()
+         * ve ekran genişliği metriklerini okuyarak her telefonda kamera deliğini %100 örten, status bar ile
+         * aynı hizada duran ve genişliği ekran genişliğine göre (fillMaxWidth + padding) ölçeklenen
+         * CutoutGeometry nesnesini hesaplar.
+         */
+        fun computeCutoutGeometry(
+            context: Context,
+            windowManager: WindowManager? = context.getSystemService(WindowManager::class.java)
+        ): CutoutGeometry {
+            val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+            fun dpPx(dp: Float): Int = (dp * density).roundToInt()
+
+            val displayManager = context.getSystemService(DisplayManager::class.java)
+            val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+            val maxWindowMetrics = runCatching { windowManager?.maximumWindowMetrics }.getOrNull()
+
+            val cutout = defaultDisplay?.cutout
+                ?: maxWindowMetrics?.windowInsets?.displayCutout
+
+            val topRect = cutout?.boundingRectTop?.takeIf { !it.isEmpty }
+            val primaryRect: Rect? = topRect ?: cutout?.boundingRects?.firstOrNull()
+
+            val screenWidthPx = maxWindowMetrics?.bounds?.width()
+                ?.takeIf { it > 0 }
+                ?: context.resources.displayMetrics.widthPixels
+            val screenWidthDp = (screenWidthPx / density).coerceAtLeast(320f)
+
+            val statusBarInsetPx = maxWindowMetrics?.windowInsets
+                ?.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
+                )?.top
+                ?.takeIf { it > 0 }
+                ?: run {
+                    val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+                    if (resId > 0) context.resources.getDimensionPixelSize(resId) else dpPx(36f)
+                }
+
+            // API 31+ cutoutPath: Kamera deliğinin gerçek dairesel sınırlarını (top > 0, bottom) verir.
+            // (Ör. Pixel 9 Pro XL'de boundingRectTop [0..159] iken cutoutPath [52.5..146.5] dairesidir).
+            val pathBounds = RectF()
+            val hasExactLensPath = runCatching {
+                val p = cutout?.cutoutPath
+                if (p != null) {
+                    p.computeBounds(pathBounds, true)
+                    !pathBounds.isEmpty && pathBounds.height() > dpPx(8f)
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+
+            // Genişletilmiş görünüm: fillMaxWidth + yatay padding (ekranın sol ve sağından 14.dp boşluk)
+            val expandedWidthDp = (screenWidthDp - (EXPANDED_HORIZONTAL_MARGIN_DP * 2f))
+                .coerceAtLeast(280f)
+
+            if (primaryRect != null && !primaryRect.isEmpty && screenWidthPx > 0) {
+                val cutoutCenter = if (hasExactLensPath) {
+                    pathBounds.centerX().roundToInt()
+                } else {
+                    primaryRect.centerX()
+                }
+                val rawOffsetFromCenter = cutoutCenter - (screenWidthPx / 2)
+                val offsetFromScreenCenter = if (kotlin.math.abs(rawOffsetFromCenter) <= dpPx(4f)) {
+                    0
+                } else {
+                    rawOffsetFromCenter
+                }
+
+                val holeWidthPx = if (hasExactLensPath) {
+                    pathBounds.width().roundToInt().coerceAtLeast(primaryRect.width())
+                } else {
+                    primaryRect.width()
+                }
+                val cutoutWidthDp = ((holeWidthPx / density) + 8f).coerceIn(28f, 120f)
+
+                val statusBarBottomPx = maxOf(
+                    statusBarInsetPx,
+                    cutout?.safeInsetTop ?: 0,
+                    primaryRect.bottom
+                )
+
+                val topY: Int
+                val compactHeightPx: Int
+
+                if (hasExactLensPath && pathBounds.top > dpPx(2f)) {
+                    // Kamera dairesinin altından status bar bitimine kadar olan simetrik çerçeve payı (en az 4.5dp)
+                    val bottomRimPx = (statusBarBottomPx - pathBounds.bottom)
+                        .coerceIn(dpPx(4.5f).toFloat(), dpPx(7f).toFloat())
+                    topY = (pathBounds.top - bottomRimPx).roundToInt().coerceAtLeast(dpPx(3f))
+                    val targetBottomY = maxOf(
+                        statusBarBottomPx,
+                        (pathBounds.bottom + bottomRimPx).roundToInt()
+                    )
+                    compactHeightPx = (targetBottomY - topY).coerceIn(dpPx(36f), dpPx(56f))
+                } else {
+                    // cutoutPath yoksa: primaryRect.top > 0 ise üstten 3.5dp pay bırak,
+                    // alt kenarı ise hem statusBarBottomPx hem de primaryRect.bottom + 4.5dp altına indir
+                    topY = if (primaryRect.top > dpPx(3f)) {
+                        (primaryRect.top - dpPx(3.5f)).coerceIn(dpPx(3f), dpPx(8f))
+                    } else {
+                        dpPx(4f)
+                    }
+                    val targetBottomY = maxOf(
+                        statusBarBottomPx,
+                        primaryRect.bottom + dpPx(4.5f)
+                    )
+                    compactHeightPx = (targetBottomY - topY).coerceIn(dpPx(36f), dpPx(56f))
+                }
+
+                val compactHeightDp = (compactHeightPx / density).coerceIn(36f, 54f)
+                val compactWidthDp = maxOf(
+                    screenWidthDp * 0.48f,
+                    cutoutWidthDp + compactHeightDp * 2.1f + 56f
+                ).coerceIn(172f, 236f)
+                val splitWidthDp = compactWidthDp + 10f + compactHeightDp
+                val statusBarClearanceDp = (compactHeightDp + 6f).coerceAtLeast(34f)
+
+                return CutoutGeometry(
+                    centerX = offsetFromScreenCenter,
+                    topY = topY,
+                    widthPx = holeWidthPx,
+                    heightPx = compactHeightPx,
+                    widthDp = cutoutWidthDp,
+                    compactHeightDp = compactHeightDp,
+                    compactWidthDp = compactWidthDp,
+                    splitWidthDp = splitWidthDp,
+                    expandedWidthDp = expandedWidthDp,
+                    statusBarClearanceDp = statusBarClearanceDp
+                )
+            } else {
+                val topY = dpPx(5f)
+                val compactHeightPx = (statusBarInsetPx - topY).coerceIn(dpPx(36f), dpPx(48f))
+                val compactHeightDp = (compactHeightPx / density).coerceIn(36f, 48f)
+                val compactWidthDp = (screenWidthDp * 0.48f).coerceIn(172f, 224f)
+                val splitWidthDp = compactWidthDp + 10f + compactHeightDp
+                return CutoutGeometry(
+                    centerX = 0,
+                    topY = topY,
+                    widthPx = dpPx(32f),
+                    heightPx = compactHeightPx,
+                    widthDp = 32f,
+                    compactHeightDp = compactHeightDp,
+                    compactWidthDp = compactWidthDp,
+                    splitWidthDp = splitWidthDp,
+                    expandedWidthDp = expandedWidthDp,
+                    statusBarClearanceDp = (compactHeightDp + 6f).coerceAtLeast(34f)
+                )
+            }
+        }
     }
 
     init {
@@ -134,61 +288,51 @@ class IslandWindowController(
      * ve maximumWindowMetrics kullanılır.
      */
     fun detectDisplayCutout(rootView: View? = null) {
-        val displayManager = context.getSystemService(DisplayManager::class.java)
-        val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
-        val maxWindowMetrics = runCatching { windowManager.maximumWindowMetrics }.getOrNull()
-
-        val cutout = defaultDisplay?.cutout
-            ?: maxWindowMetrics?.windowInsets?.displayCutout
-
-        val topRect = cutout?.boundingRectTop?.takeIf { !it.isEmpty }
-        val primaryRect: Rect? = topRect ?: cutout?.boundingRects?.firstOrNull()
-
-        val screenWidth = maxWindowMetrics?.bounds?.width()
-            ?.takeIf { it > 0 }
-            ?: context.resources.displayMetrics.widthPixels
-
-        val newGeometry = if (primaryRect != null && !primaryRect.isEmpty && screenWidth > 0) {
-            val cutoutCenter = primaryRect.centerX()
-            val rawOffsetFromCenter = cutoutCenter - (screenWidth / 2)
-            // Merkezdeki kamera deliklerinde (1-2px OEM yuvarlama farklarını) tam 0 merkezle
-            val offsetFromScreenCenter = if (kotlin.math.abs(rawOffsetFromCenter) <= dpToPx(4)) {
-                0
-            } else {
-                rawOffsetFromCenter
-            }
-            val widthPx = primaryRect.width()
-            val pillHeightPx = dpToPx(36)
-            val centeredTopY = (primaryRect.centerY() - (pillHeightPx / 2)).coerceAtLeast(dpToPx(3))
-
-            CutoutGeometry(
-                centerX = offsetFromScreenCenter,
-                topY = centeredTopY,
-                widthPx = widthPx,
-                heightPx = primaryRect.height(),
-                widthDp = ((widthPx / density) + 8f).coerceIn(28f, 120f)
-            )
-        } else {
-            // Cihazda raporlanan kesit yoksa varsayılan üst-orta hizalama
-            CutoutGeometry(
-                centerX = 0,
-                topY = dpToPx(6),
-                widthPx = dpToPx(32),
-                heightPx = dpToPx(32),
-                widthDp = 32f
-            )
-        }
+        val newGeometry = computeCutoutGeometry(context, windowManager)
 
         val geometryChanged = cutoutGeometry != newGeometry
         cutoutGeometry = newGeometry
+        IslandServiceBridge.updateCutoutGeometry(newGeometry)
 
-        if (geometryChanged && isViewAttached && rootView != null && currentProfile != null && currentProfile != WindowBoundsProfile.ZERO_HIDDEN) {
-            val targetX = newGeometry.centerX + userOffsetXInPx
-            val targetY = newGeometry.topY + userOffsetYInPx
-            if (layoutParams.x != targetX || layoutParams.y != targetY) {
-                layoutParams.x = targetX
-                layoutParams.y = targetY
-                windowManager.updateViewLayout(rootView, layoutParams)
+        val activeProfile = currentProfile
+        if (geometryChanged && isViewAttached && rootView != null && activeProfile != null && activeProfile != WindowBoundsProfile.ZERO_HIDDEN) {
+            when (activeProfile) {
+                WindowBoundsProfile.COMPACT_PILL -> {
+                    val compactWindowWidthDp = maxOf(
+                        (newGeometry.compactWidthDp + 88f).roundToInt(),
+                        (newGeometry.splitWidthDp + 28f).roundToInt()
+                    )
+                    updateDimensionsAndFlags(
+                        composeView = rootView,
+                        widthDp = compactWindowWidthDp,
+                        heightDp = (newGeometry.compactHeightDp + 8f).roundToInt(),
+                        watchOutsideTouch = false,
+                        focusable = false,
+                        centerOnScreen = false
+                    )
+                }
+                WindowBoundsProfile.SPLIT_METABALL -> {
+                    updateDimensionsAndFlags(
+                        composeView = rootView,
+                        widthDp = (newGeometry.splitWidthDp + 28f).roundToInt(),
+                        heightDp = (newGeometry.compactHeightDp + 8f).roundToInt(),
+                        watchOutsideTouch = false,
+                        focusable = false,
+                        centerOnScreen = false
+                    )
+                }
+                WindowBoundsProfile.EXPANDED_CARD -> {
+                    val dynamicExpandedHeightDp = EXPANDED_BASE_WINDOW_HEIGHT_DP + newGeometry.statusBarClearanceDp.roundToInt()
+                    updateDimensionsAndFlags(
+                        composeView = rootView,
+                        widthDp = (newGeometry.expandedWidthDp + 16f).roundToInt(),
+                        heightDp = dynamicExpandedHeightDp,
+                        watchOutsideTouch = true,
+                        focusable = currentFocusable,
+                        centerOnScreen = true
+                    )
+                }
+                WindowBoundsProfile.ZERO_HIDDEN -> Unit
             }
         }
     }
@@ -249,36 +393,47 @@ class IslandWindowController(
             WindowBoundsProfile.COMPACT_PILL -> {
                 composeView.visibility = View.VISIBLE
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
+                val geom = cutoutGeometry
+                val compactWindowWidthDp = maxOf(
+                    (geom.compactWidthDp + 88f).roundToInt(),
+                    (geom.splitWidthDp + 28f).roundToInt()
+                )
                 updateDimensionsAndFlags(
                     composeView = composeView,
-                    widthDp = COMPACT_WINDOW_WIDTH_DP,
-                    heightDp = COMPACT_WINDOW_HEIGHT_DP,
+                    widthDp = compactWindowWidthDp,
+                    heightDp = (geom.compactHeightDp + 8f).roundToInt(),
                     watchOutsideTouch = false,
-                    focusable = false
+                    focusable = false,
+                    centerOnScreen = false
                 )
             }
 
             WindowBoundsProfile.SPLIT_METABALL -> {
                 composeView.visibility = View.VISIBLE
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
+                val geom = cutoutGeometry
                 updateDimensionsAndFlags(
                     composeView = composeView,
-                    widthDp = SPLIT_WINDOW_WIDTH_DP,
-                    heightDp = COMPACT_WINDOW_HEIGHT_DP,
+                    widthDp = (geom.splitWidthDp + 28f).roundToInt(),
+                    heightDp = (geom.compactHeightDp + 8f).roundToInt(),
                     watchOutsideTouch = false,
-                    focusable = false
+                    focusable = false,
+                    centerOnScreen = false
                 )
             }
 
             WindowBoundsProfile.EXPANDED_CARD -> {
                 composeView.visibility = View.VISIBLE
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
+                val geom = cutoutGeometry
+                val dynamicExpandedHeightDp = EXPANDED_BASE_WINDOW_HEIGHT_DP + geom.statusBarClearanceDp.roundToInt()
                 updateDimensionsAndFlags(
                     composeView = composeView,
-                    widthDp = EXPANDED_WINDOW_WIDTH_DP,
-                    heightDp = EXPANDED_WINDOW_HEIGHT_DP,
+                    widthDp = (geom.expandedWidthDp + 16f).roundToInt(),
+                    heightDp = dynamicExpandedHeightDp,
                     watchOutsideTouch = true,
-                    focusable = effectiveFocusable
+                    focusable = effectiveFocusable,
+                    centerOnScreen = true
                 )
             }
         }
@@ -311,11 +466,16 @@ class IslandWindowController(
         widthDp: Int,
         heightDp: Int,
         watchOutsideTouch: Boolean,
-        focusable: Boolean
+        focusable: Boolean,
+        centerOnScreen: Boolean = false
     ) {
         layoutParams.width = dpToPx(widthDp)
         layoutParams.height = dpToPx(heightDp)
-        layoutParams.x = cutoutGeometry.centerX + userOffsetXInPx
+        layoutParams.x = if (centerOnScreen) {
+            userOffsetXInPx
+        } else {
+            cutoutGeometry.centerX + userOffsetXInPx
+        }
         layoutParams.y = cutoutGeometry.topY + userOffsetYInPx
 
         val baseFlags = if (watchOutsideTouch) BASE_EXPANDED_FLAGS else BASE_COMPACT_FLAGS
@@ -326,6 +486,7 @@ class IslandWindowController(
         }
 
         windowManager.updateViewLayout(composeView, layoutParams)
+        composeView.requestApplyInsets()
     }
 
     private fun dpToPx(dp: Int): Int = (dp * density).roundToInt()
