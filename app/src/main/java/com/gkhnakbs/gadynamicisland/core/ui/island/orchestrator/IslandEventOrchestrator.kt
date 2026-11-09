@@ -33,8 +33,9 @@ enum class IslandPriority(val weight: Int) {
 enum class WindowBoundsProfile(val rank: Int) {
     ZERO_HIDDEN(0),
     COMPACT_PILL(1),
-    SPLIT_METABALL(2),
-    EXPANDED_CARD(3)
+    COMPACT_WIDE_PILL(2),
+    SPLIT_METABALL(3),
+    EXPANDED_CARD(4)
 }
 
 @Immutable
@@ -129,6 +130,7 @@ sealed interface IslandPayload {
         val artistName: String,
         val albumArt: ImageBitmap? = null,
         val isPlaying: Boolean = true,
+        val isFavorite: Boolean = false,
         val progressFraction: Float = 0f,
         val packageName: String = "",
         val audioOutputName: String = "Hoparlör",
@@ -227,6 +229,16 @@ class IslandEventOrchestrator(
     @Volatile
     private var lastOutsideCollapseRealtimeMs: Long = 0L
 
+    private fun compactBoundsProfileFor(payload: IslandPayload): WindowBoundsProfile {
+        val isWide = when (payload) {
+            is IslandPayload.IncomingCall -> payload.isOngoing
+            is IslandPayload.TransientSystemAlert ->
+                !payload.copyableText.isNullOrBlank() || payload.badgeText.contains("✓")
+            else -> false
+        }
+        return if (isWide) WindowBoundsProfile.COMPACT_WIDE_PILL else WindowBoundsProfile.COMPACT_PILL
+    }
+
     private fun resolveEffectiveBounds(intrinsicProfile: WindowBoundsProfile): WindowBoundsProfile {
         val prevIntrinsic = lastIntrinsicProfile
         lastIntrinsicProfile = intrinsicProfile
@@ -291,7 +303,7 @@ class IslandEventOrchestrator(
                 resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
                 IslandUiState.Expanded(call, requiresKeyboardFocus = ctrl.requiresKeyboardFocus)
             } else {
-                val bounds = resolveEffectiveBounds(WindowBoundsProfile.COMPACT_PILL)
+                val bounds = resolveEffectiveBounds(compactBoundsProfileFor(call))
                 IslandUiState.Compact(call, windowProfile = bounds)
             }
         }
@@ -302,7 +314,7 @@ class IslandEventOrchestrator(
                 resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
                 IslandUiState.Expanded(transient, requiresKeyboardFocus = ctrl.requiresKeyboardFocus)
             } else {
-                val bounds = resolveEffectiveBounds(WindowBoundsProfile.COMPACT_PILL)
+                val bounds = resolveEffectiveBounds(compactBoundsProfileFor(transient))
                 IslandUiState.Compact(transient, isTransient = true, windowProfile = bounds)
             }
         }
@@ -346,8 +358,9 @@ class IslandEventOrchestrator(
         }
 
         // 7. Tek Aktif Görev -> COMPACT PILL
-        val bounds = resolveEffectiveBounds(WindowBoundsProfile.COMPACT_PILL)
-        IslandUiState.Compact(activeList.first(), windowProfile = bounds)
+        val singlePayload = activeList.first()
+        val bounds = resolveEffectiveBounds(compactBoundsProfileFor(singlePayload))
+        IslandUiState.Compact(singlePayload, windowProfile = bounds)
     }
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, IslandUiState.Hidden)

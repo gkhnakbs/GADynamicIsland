@@ -9,6 +9,7 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaMetadata
+import android.media.Rating
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
@@ -21,6 +22,7 @@ import com.gkhnakbs.gadynamicisland.core.ui.island.core.MediaTransportActions
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.AudioOutputRoute
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +53,7 @@ class IslandMediaControllerManager(
     private var isStarted = false
 
     private val registeredCallbacks = HashMap<MediaController, MediaController.Callback>()
+    private val favoritedTrackKeys = HashSet<String>()
     private var primaryController: MediaController? = null
     private var pauseAutoDismissJob: Job? = null
     private var syncJob: Job? = null
@@ -126,13 +129,12 @@ class IslandMediaControllerManager(
         }
 
         // Aktif sistem oturumu yoksa (Simülasyon modu) mevcut Media payload durumunu tersine çevir
-        val currentUi = orchestrator.uiState.value
-        val currentMedia = when (currentUi) {
-            is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Compact ->
+        val currentMedia = when (val currentUi = orchestrator.uiState.value) {
+            is IslandUiState.Compact ->
                 currentUi.payload as? IslandPayload.Media
-            is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Expanded ->
+            is IslandUiState.Expanded ->
                 currentUi.payload as? IslandPayload.Media
-            is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Split ->
+            is IslandUiState.Split ->
                 (currentUi.primary as? IslandPayload.Media) ?: (currentUi.secondary as? IslandPayload.Media)
             else -> null
         } ?: return
@@ -159,16 +161,12 @@ class IslandMediaControllerManager(
 
     override fun skipToNext() {
         val controller = primaryController
-        if (controller != null) {
-            controller.transportControls.skipToNext()
-        }
+        controller?.transportControls?.skipToNext()
     }
 
     override fun skipToPrevious() {
         val controller = primaryController
-        if (controller != null) {
-            controller.transportControls.skipToPrevious()
-        }
+        controller?.transportControls?.skipToPrevious()
     }
 
     override fun seekToFraction(fraction: Float) {
@@ -192,16 +190,66 @@ class IslandMediaControllerManager(
         updateActiveMediaOptimisticSeek(targetPosMs, effectiveDuration, clamped)
     }
 
+    override fun toggleFavorite() {
+        val currentMedia = orchestrator.currentMedia ?: findCurrentMediaPayload() ?: return
+        val nextFavorite = !currentMedia.isFavorite
+
+        val controller = primaryController
+        if (controller != null) {
+            val pkg = controller.packageName.orEmpty()
+            val metadata = controller.metadata
+            val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                ?: currentMedia.trackTitle
+            val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
+                ?: currentMedia.artistName
+            val trackKey = "$pkg|$title|$artist"
+
+            synchronized(favoritedTrackKeys) {
+                if (nextFavorite) {
+                    favoritedTrackKeys.add(trackKey)
+                } else {
+                    favoritedTrackKeys.remove(trackKey)
+                }
+            }
+
+            // 1. Medya oturumunda (Spotify, YT Music, Apple Music vb.) CustomAction varsa tetikle
+            val customActions = controller.playbackState?.customActions.orEmpty()
+            val favoriteAction = findFavoriteCustomAction(customActions, nextFavorite)
+            if (favoriteAction != null) {
+                runCatching {
+                    controller.transportControls.sendCustomAction(favoriteAction, favoriteAction.extras)
+                }
+            }
+
+            // 2. Medya oturumu Rating API destekliyorsa (veya fallback olarak) setRating gönder
+            runCatching {
+                val rating = when (controller.ratingType) {
+                    Rating.RATING_THUMB_UP_DOWN -> Rating.newThumbRating(nextFavorite)
+                    Rating.RATING_3_STARS -> Rating.newStarRating(Rating.RATING_3_STARS, if (nextFavorite) 3f else 0f)
+                    Rating.RATING_4_STARS -> Rating.newStarRating(Rating.RATING_4_STARS, if (nextFavorite) 4f else 0f)
+                    Rating.RATING_5_STARS -> Rating.newStarRating(Rating.RATING_5_STARS, if (nextFavorite) 5f else 0f)
+                    Rating.RATING_PERCENTAGE -> Rating.newPercentageRating(if (nextFavorite) 100f else 0f)
+                    else -> Rating.newHeartRating(nextFavorite)
+                }
+                controller.transportControls.setRating(rating)
+            }
+        }
+
+        // Anında (0ms gecikmeyle) Dinamik Ada üzerindeki kalp durumunu güncelle
+        orchestrator.updateMedia(
+            currentMedia.copy(isFavorite = nextFavorite)
+        )
+    }
+
     override fun openSourceApp() {
         val controller = primaryController ?: return
         val sessionPi = controller.sessionActivity
         if (sessionPi != null) {
             val sent = runCatching {
-                val options = ActivityOptions.makeBasic()
-                    .setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
-                    .toBundle()
+                val options = createBackgroundLaunchBundle()
                 sessionPi.send(context, 0, null, null, null, null, options)
                 true
             }.getOrElse {
@@ -223,6 +271,18 @@ class IslandMediaControllerManager(
                     context.startActivity(launchIntent)
                 }
             }
+        }
+    }
+
+    private fun createBackgroundLaunchBundle(): android.os.Bundle? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+                )
+                .toBundle()
+        } else {
+            null
         }
     }
 
@@ -383,6 +443,11 @@ class IslandMediaControllerManager(
         syncJob?.cancel()
         syncJob = scope.launch {
             val cachePrefix = "$pkg|$title|$artist"
+            val isFavorite = resolveIsFavorite(
+                metadata = metadata,
+                playbackState = playbackState,
+                trackKey = cachePrefix
+            )
             val paletteEntry = paletteCache.getOrExtract(cachePrefix, rawArt)
             val payload = IslandPayload.Media(
                 id = "media_$pkg",
@@ -390,6 +455,7 @@ class IslandMediaControllerManager(
                 artistName = artist.ifBlank { friendlyAppName },
                 albumArt = paletteEntry?.thumbnail,
                 isPlaying = isPlaying,
+                isFavorite = isFavorite,
                 progressFraction = anchor.computeProgressFraction(),
                 packageName = friendlyAppName,
                 audioOutputName = audioOutputName,
@@ -401,6 +467,90 @@ class IslandMediaControllerManager(
                 accentColor = paletteEntry?.oledAccentColor ?: DEFAULT_MEDIA_ACCENT
             )
             orchestrator.updateMedia(payload)
+        }
+    }
+
+    private fun resolveIsFavorite(
+        metadata: MediaMetadata?,
+        playbackState: PlaybackState?,
+        trackKey: String
+    ): Boolean {
+        val userRating = runCatching {
+            metadata?.getRating(MediaMetadata.METADATA_KEY_USER_RATING)
+        }.getOrNull()
+        if (userRating != null && userRating.isRated) {
+            return when (userRating.ratingStyle) {
+                Rating.RATING_HEART -> userRating.hasHeart()
+                Rating.RATING_THUMB_UP_DOWN -> userRating.isThumbUp
+                Rating.RATING_3_STARS, Rating.RATING_4_STARS, Rating.RATING_5_STARS ->
+                    userRating.starRating >= 3f
+                Rating.RATING_PERCENTAGE -> userRating.percentRating >= 50f
+                else -> false
+            }
+        }
+
+        val customActions = playbackState?.customActions.orEmpty()
+        for (action in customActions) {
+            val id = action.action.lowercase()
+            val name = action.name.toString().lowercase()
+            val combined = "$id $name"
+            if ("unfavorite" in combined ||
+                "unlike" in combined ||
+                "remove_from_collection" in combined ||
+                "remove_from_library" in combined ||
+                "heart_on" in combined ||
+                "favorite_on" in combined ||
+                "thumb_up_on" in combined ||
+                "favorilerden çıkar" in combined ||
+                "beğeniyi kaldır" in combined
+            ) {
+                synchronized(favoritedTrackKeys) { favoritedTrackKeys.add(trackKey) }
+                return true
+            }
+        }
+
+        return synchronized(favoritedTrackKeys) { trackKey in favoritedTrackKeys }
+    }
+
+    private fun findFavoriteCustomAction(
+        customActions: List<PlaybackState.CustomAction>,
+        targetFavorite: Boolean
+    ): PlaybackState.CustomAction? {
+        if (customActions.isEmpty()) return null
+        val candidates = customActions.filter { action ->
+            val combined = "${action.action} ${action.name}".lowercase()
+            val isNegativeThumb = "dislike" in combined || "thumb_down" in combined || "thumbs_down" in combined
+            !isNegativeThumb && (
+                "like" in combined ||
+                    "fav" in combined ||
+                    "heart" in combined ||
+                    "thumb_up" in combined ||
+                    "thumbs_up" in combined ||
+                    "thumbsup" in combined ||
+                    "collection" in combined ||
+                    "library" in combined ||
+                    "save" in combined ||
+                    "love" in combined ||
+                    "star" in combined ||
+                    "beğen" in combined ||
+                    "begen" in combined ||
+                    "favori" in combined ||
+                    "kalp" in combined
+                )
+        }
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates.first()
+
+        return if (targetFavorite) {
+            candidates.firstOrNull { action ->
+                val c = "${action.action} ${action.name}".lowercase()
+                "unfav" !in c && "unlike" !in c && "remove" !in c
+            } ?: candidates.first()
+        } else {
+            candidates.firstOrNull { action ->
+                val c = "${action.action} ${action.name}".lowercase()
+                "unfav" in c || "unlike" in c || "remove" in c
+            } ?: candidates.first()
         }
     }
 
@@ -463,10 +613,14 @@ class IslandMediaControllerManager(
                 ?: return AudioOutputRoute.SPEAKER to "Hoparlör"
 
             val attrs = audioAttributes ?: DEFAULT_MEDIA_ATTRIBUTES
-            // API 33+ (minSdk = 34): AudioPolicyManager üzerinden doğrudan aktif medya çıkış cihazını al
-            val activeRoutedDevices: List<AudioDeviceInfo> = runCatching {
-                audioManager.getAudioDevicesForAttributes(attrs)
-            }.getOrNull().orEmpty()
+            // API 33+ (TIRAMISU): AudioPolicyManager üzerinden doğrudan aktif medya çıkış cihazını al
+            val activeRoutedDevices: List<AudioDeviceInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                runCatching {
+                    audioManager.getAudioDevicesForAttributes(attrs)
+                }.getOrNull().orEmpty()
+            } else {
+                emptyList()
+            }
 
             if (activeRoutedDevices.isNotEmpty()) {
                 classifyAudioDeviceList(activeRoutedDevices)?.let { return it }

@@ -229,7 +229,6 @@ internal fun ExpandedMediaCard(
             (timelineAnchor.computeCurrentPositionMs() / 1000L).toInt().coerceIn(0, totalSec)
         )
     }
-    var isFavorite by remember { mutableStateOf(true) }
 
     // Kullanıcı parmağıyla çubuğu kaydırırken (scrubbing) anlık kesir ve durumu tutar
     var isScrubbing by remember { mutableStateOf(false) }
@@ -492,16 +491,27 @@ internal fun ExpandedMediaCard(
             // Sol: Favorite Heart Button
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(32.dp)
                     .clip(CircleShape)
-                    .pointerInput(Unit) {
-                        detectTapGestures(onTap = { isFavorite = !isFavorite })
+                    .background(
+                        if (media.isFavorite) {
+                            ObsidianColors.PrimaryContainer.copy(alpha = 0.16f)
+                        } else {
+                            Color.Transparent
+                        }
+                    )
+                    .pointerInput(media.id, media.isFavorite) {
+                        detectTapGestures(
+                            onTap = {
+                                IslandServiceBridge.dispatchMediaToggleFavorite()
+                            }
+                        )
                     },
                 contentAlignment = Alignment.Center
             ) {
                 ObsidianSymbolGlyph(
                     symbol = ObsidianSymbol.FAVORITE,
-                    tint = if (isFavorite) ObsidianColors.PrimaryContainer else ObsidianColors.OnSurfaceVariant,
+                    tint = if (media.isFavorite) ObsidianColors.PrimaryContainer else ObsidianColors.OnSurfaceVariant,
                     size = 18.dp
                 )
             }
@@ -1487,6 +1497,11 @@ internal fun ExpandedTransientAlertCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            Text(
+                text = alert.badgeText,
+                color = alert.accentColor,
+                style = ObsidianTypography.LabelLgTabular
+            )
             if (isCopyableOtp) {
                 ObsidianSymbolGlyph(
                     symbol = ObsidianSymbol.CONTENT_COPY,
@@ -1494,11 +1509,6 @@ internal fun ExpandedTransientAlertCard(
                     size = 15.dp
                 )
             }
-            Text(
-                text = if (isCopyableOtp) "Kopyala: ${alert.badgeText}" else alert.badgeText,
-                color = alert.accentColor,
-                style = ObsidianTypography.LabelLgTabular
-            )
         }
     }
 }

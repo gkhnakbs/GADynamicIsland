@@ -84,6 +84,7 @@ class ShelfStorageManager(
         sourceUri: Uri,
         customLabel: String? = null
     ): ShelfItem? = withContext(Dispatchers.IO) {
+        if (!IS_COPY_MECHANISM_ENABLED) return@withContext null
         runCatching {
             val resolver = context.contentResolver
             val mimeType = resolver.getType(sourceUri) ?: "application/octet-stream"
@@ -126,6 +127,7 @@ class ShelfStorageManager(
         text: String,
         label: String = "Kopyalanan Metin"
     ): ShelfItem? = withContext(Dispatchers.IO) {
+        if (!IS_COPY_MECHANISM_ENABLED) return@withContext null
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return@withContext null
 
@@ -189,70 +191,23 @@ class ShelfStorageManager(
      * algılayıp otomatik genişlemesini ve bırakıldığında (ACTION_DROP) sepete kaydetmesini sağlar.
      */
     fun createGlobalDragTargetListener(): View.OnDragListener {
-        return View.OnDragListener { _, event ->
-            when (event.action) {
-                DragEvent.ACTION_DRAG_STARTED -> {
-                    val desc = event.clipDescription
-                    val supported = desc != null && (
-                        desc.hasMimeType("image/*") ||
-                            desc.hasMimeType("text/*") ||
-                            desc.hasMimeType("*/*")
-                        )
-                    if (supported) {
-                        setDragOverState(true)
-                    }
-                    supported
-                }
-
-                DragEvent.ACTION_DRAG_ENTERED -> {
-                    setDragOverState(true)
-                    true
-                }
-
-                DragEvent.ACTION_DRAG_LOCATION -> true
-
-                DragEvent.ACTION_DRAG_EXITED -> {
-                    true
-                }
-
-                DragEvent.ACTION_DROP -> {
-                    setDragOverState(false)
-                    val clipData = event.clipData
-                    if (clipData != null && clipData.itemCount > 0) {
-                        val first = clipData.getItemAt(0)
-                        val uri = first.uri
-                        val text = first.text?.toString()
-                        scope.launch {
-                            if (uri != null) {
-                                ingestExternalUri(uri)
-                            } else if (!text.isNullOrBlank()) {
-                                ingestTextItem(text)
-                            }
-                        }
-                    }
-                    true
-                }
-
-                DragEvent.ACTION_DRAG_ENDED -> {
-                    setDragOverState(false)
-                    true
-                }
-
-                else -> false
+        return View.OnDragListener { _, _ ->
+            if (!IS_COPY_MECHANISM_ENABLED) {
+                return@OnDragListener false
             }
+            false
         }
     }
 
     /**
      * Android 10+ Pano (Clipboard) Çözümü ("Focus-Pulse"):
-     * Arka plan servislerinin panoyu okumasını engelleyen güvenlik kısıtlamasını aşmak için
-     * penceredeki FLAG_NOT_FOCUSABLE bayrağını 25ms süreyle kaldırır, odak kazanıldığı karede
-     * panoyu okuyup bayrağı derhal geri yükler.
+     * Şimdilik devre dışı bırakılmıştır (IS_COPY_MECHANISM_ENABLED = false).
      */
     fun captureClipboardWithFocusPulse(
         windowController: IslandWindowController,
         overlayView: View
     ) {
+        if (!IS_COPY_MECHANISM_ENABLED) return
         scope.launch(Dispatchers.Main.immediate) {
             try {
                 windowController.setTemporaryFocusPulse(overlayView, enableFocus = true)
@@ -419,6 +374,7 @@ class ShelfStorageManager(
     }
 
     companion object {
+        const val IS_COPY_MECHANISM_ENABLED = false
         const val SHELF_CACHE_DIR_NAME = "notch_shelf"
         const val FILE_PROVIDER_AUTHORITY_SUFFIX = ".shelf.fileprovider"
         const val THUMBNAIL_SIZE_PX = 160

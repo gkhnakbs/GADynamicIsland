@@ -209,8 +209,7 @@ fun DynamicIslandHost(
     val compactHeightDp = deviceGeometry.compactHeightDp
     val splitWidthDp = deviceGeometry.splitWidthDp
     val expandedWidthDp = deviceGeometry.expandedWidthDp
-    val callCompactWidthDp = (compactWidthDp + 68f)
-        .coerceIn(252f, (expandedWidthDp - 24f).coerceAtLeast(252f))
+    val callCompactWidthDp = deviceGeometry.wideCompactWidthDp
     val statusBarTopDp = deviceGeometry.statusBarClearanceDp
     val expandedTotalHeightDp = ObsidianMetrics.ExpandedHeight.value + statusBarTopDp
 

@@ -215,6 +215,8 @@ fun IslandControlPanelScreen(
                     accentColor = ObsidianColors.PrimaryContainer
                 )
             )
+        } else if (isServiceActive) {
+            orchestrator.clearDemoPayloads()
         }
     }
 
@@ -1220,6 +1222,7 @@ private fun ProMediaSpecCard(
             trackTitle = "Starboy",
             artistName = "The Weeknd & Daft Punk",
             isPlaying = isPlaying,
+            isFavorite = isFavorite,
             progressFraction = progress,
             timelineAnchorRealtimeMs = android.os.SystemClock.elapsedRealtime(),
             anchorPositionMs = (230_000L * progress).toLong(),
@@ -1453,7 +1456,18 @@ private fun ProMediaSpecCard(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .clickable { isFavorite = !isFavorite },
+                        .background(
+                            if (isFavorite) {
+                                ObsidianColors.PrimaryContainer.copy(alpha = 0.16f)
+                            } else {
+                                Color.Transparent
+                            }
+                        )
+                        .clickable {
+                            isFavorite = !isFavorite
+                            IslandServiceBridge.dispatchMediaToggleFavorite()
+                            syncMediaToIsland()
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     ObsidianSymbolGlyph(
@@ -2808,7 +2822,7 @@ private fun TransientAlertsSection(
                 )
             }
 
-            Box(
+            Row(
                 modifier = Modifier
                     .clip(ObsidianRadius.ShapeCapsule)
                     .background(ObsidianColors.SecondaryContainer.copy(alpha = 0.16f))
@@ -2817,15 +2831,22 @@ private fun TransientAlertsSection(
                         color = ObsidianColors.SecondaryContainer.copy(alpha = 0.30f),
                         shape = ObsidianRadius.ShapeCapsule
                     )
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
-                    text = "Kopyala: 482910",
+                    text = "482910",
                     color = ObsidianColors.SecondaryContainer,
                     style = ObsidianTypography.LabelSmTabular.copy(
                         fontSize = 11.sp,
                         letterSpacing = 0.sp
                     )
+                )
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.CONTENT_COPY,
+                    tint = ObsidianColors.SecondaryContainer,
+                    size = 13.dp
                 )
             }
         }

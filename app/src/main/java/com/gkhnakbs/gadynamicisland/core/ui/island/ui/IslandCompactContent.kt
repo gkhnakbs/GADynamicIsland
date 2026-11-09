@@ -239,13 +239,34 @@ fun IslandCompactContent(
                 }
 
                 is IslandPayload.TransientSystemAlert -> {
-                    Text(
-                        text = payload.badgeText,
-                        color = payload.accentColor,
-                        style = ObsidianTypography.LabelMdTabular,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    val hasCopyableCode = !payload.copyableText.isNullOrBlank()
+                    if (hasCopyableCode) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = payload.badgeText,
+                                color = payload.accentColor,
+                                style = ObsidianTypography.LabelMdTabular,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            ObsidianSymbolGlyph(
+                                symbol = ObsidianSymbol.CONTENT_COPY,
+                                tint = payload.accentColor,
+                                size = 14.dp
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = payload.badgeText,
+                            color = payload.accentColor,
+                            style = ObsidianTypography.LabelMdTabular,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 is IslandPayload.NotchShelf -> {

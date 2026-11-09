@@ -117,7 +117,7 @@ class IslandAccessibilityService : AccessibilityService() {
         ).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             lifecycleOwner.attachToView(this)
-            setOnDragListener(shelfStorageManager.createGlobalDragTargetListener())
+            // Yazı ve fotoğraf kopyalama / sürükle-bırak mekanizması şimdilik devre dışı bırakıldı
             setContent {
                 GADynamicIslandTheme {
                     val cutoutGeometry by windowController.cutoutGeometryFlow.collectAsStateWithLifecycle()
@@ -145,15 +145,17 @@ class IslandAccessibilityService : AccessibilityService() {
             ) { profile, state ->
                 val needsKeyboard = (state as? IslandUiState.Expanded)
                     ?.requiresKeyboardFocus == true
-                profile to needsKeyboard
+                val isUntouchable = state is IslandUiState.Hidden
+                Triple(profile, needsKeyboard, isUntouchable)
             }
                 .distinctUntilChanged()
-                .collect { (profile, needsKeyboard) ->
+                .collect { (profile, needsKeyboard, isUntouchable) ->
                     windowController.applyBoundsProfile(
                         composeView = composeView,
                         lifecycleOwner = lifecycleOwner,
                         profile = profile,
-                        requiresKeyboardFocus = needsKeyboard
+                        requiresKeyboardFocus = needsKeyboard,
+                        isUntouchable = isUntouchable
                     )
                 }
         }
@@ -204,17 +206,7 @@ class IslandAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
-            if (!::shelfStorageManager.isInitialized || !::windowController.isInitialized || !::composeView.isInitialized) {
-                return
-            }
-            val now = android.os.SystemClock.elapsedRealtime()
-            // Çok sık metin seçimi olaylarını 1200ms debounce ile sınırla
-            if (now - lastSelectionPulseRealtimeMs >= 1200L) {
-                lastSelectionPulseRealtimeMs = now
-                shelfStorageManager.captureClipboardWithFocusPulse(windowController, composeView)
-            }
-        }
+        // Yazı ve fotoğraf kopyalama (pano yakalama) mekanizması şimdilik devre dışı bırakıldı.
     }
 
     override fun onInterrupt() = Unit

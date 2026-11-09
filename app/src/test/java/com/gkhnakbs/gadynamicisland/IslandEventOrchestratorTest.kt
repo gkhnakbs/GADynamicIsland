@@ -423,17 +423,28 @@ class IslandEventOrchestratorTest {
         val updated = orchestrator.currentMedia!!
         assertEquals(0.75f, updated.progressFraction, 0.001f)
         assertEquals(150_000L, updated.anchorPositionMs)
+        assertEquals(false, updated.isFavorite)
+
+        // Toggle favorite in simulation fallback mode
+        IslandServiceBridge.dispatchMediaToggleFavorite()
+        assertEquals(true, orchestrator.currentMedia!!.isFavorite)
 
         var openSourceCalled = false
+        var toggleFavoriteCalled = false
         IslandServiceBridge.bindMediaTransportActions(object : com.gkhnakbs.gadynamicisland.core.ui.island.core.MediaTransportActions {
             override fun togglePlayPause() = Unit
             override fun skipToNext() = Unit
             override fun skipToPrevious() = Unit
             override fun seekToFraction(fraction: Float) = Unit
+            override fun toggleFavorite() {
+                toggleFavoriteCalled = true
+            }
             override fun openSourceApp() {
                 openSourceCalled = true
             }
         })
+        IslandServiceBridge.dispatchMediaToggleFavorite()
+        assertTrue(toggleFavoriteCalled)
         IslandServiceBridge.dispatchMediaOpenSourceApp()
         assertTrue(openSourceCalled)
         IslandServiceBridge.bindMediaTransportActions(null)

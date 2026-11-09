@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -83,10 +85,14 @@ fun ObsidianSymbolGlyph(
     modifier: Modifier = Modifier,
     size: Dp = 18.dp
 ) {
+    val currentSymbol by rememberUpdatedState(symbol)
+    val currentTint by rememberUpdatedState(tint)
+
     Spacer(
         modifier = modifier
             .size(size)
             .drawWithCache {
+                val activeSymbol = currentSymbol
                 val w = this.size.width
                 val h = this.size.height
                 val strokePx = (this.size.minDimension * 0.105f).coerceAtLeast(1.4f)
@@ -98,7 +104,7 @@ fun ObsidianSymbolGlyph(
                 val primaryPath = Path()
                 val secondaryPath = Path()
                 buildSymbolPaths(
-                    symbol = symbol,
+                    symbol = activeSymbol,
                     w = w,
                     h = h,
                     primary = primaryPath,
@@ -107,8 +113,8 @@ fun ObsidianSymbolGlyph(
 
                 onDrawBehind {
                     drawCachedSymbol(
-                        symbol = symbol,
-                        tint = tint,
+                        symbol = activeSymbol,
+                        tint = currentTint,
                         w = w,
                         h = h,
                         strokePx = strokePx,
@@ -201,12 +207,27 @@ private fun buildSymbolPaths(
         }
 
         ObsidianSymbol.FAVORITE -> {
-            primary.moveTo(w * 0.50f, h * 0.80f)
-            primary.cubicTo(w * 0.16f, h * 0.56f, w * 0.16f, h * 0.24f, w * 0.36f, h * 0.24f)
-            primary.cubicTo(w * 0.44f, h * 0.24f, w * 0.50f, h * 0.32f, w * 0.50f, h * 0.36f)
-            primary.cubicTo(w * 0.50f, h * 0.32f, w * 0.56f, h * 0.24f, w * 0.64f, h * 0.24f)
-            primary.cubicTo(w * 0.84f, h * 0.24f, w * 0.84f, h * 0.56f, w * 0.50f, h * 0.80f)
+            val sx = w / 24f
+            val sy = h / 24f
+            primary.moveTo(12.0f * sx, 20.15f * sy)
+            primary.lineTo(10.65f * sx, 18.92f * sy)
+            primary.cubicTo(5.8f * sx, 14.52f * sy, 2.8f * sx, 11.72f * sy, 2.8f * sx, 8.4f * sy)
+            primary.cubicTo(2.8f * sx, 5.65f * sy, 4.95f * sx, 3.5f * sy, 7.7f * sx, 3.5f * sy)
+            primary.cubicTo(9.35f * sx, 3.5f * sy, 10.95f * sx, 4.3f * sy, 12.0f * sx, 5.6f * sy)
+            primary.cubicTo(13.05f * sx, 4.3f * sy, 14.65f * sx, 3.5f * sy, 16.3f * sx, 3.5f * sy)
+            primary.cubicTo(19.05f * sx, 3.5f * sy, 21.2f * sx, 5.65f * sy, 21.2f * sx, 8.4f * sy)
+            primary.cubicTo(21.2f * sx, 11.72f * sy, 18.2f * sx, 14.52f * sy, 13.35f * sx, 18.92f * sy)
             primary.close()
+        }
+
+        ObsidianSymbol.CONTENT_COPY -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            // Sol-alt L şeklindeki arka sayfa çizgisi (Görsel 1 ile birebir)
+            primary.moveTo(4.0f * sx, 6.5f * sy)
+            primary.lineTo(4.0f * sx, 18.5f * sy)
+            primary.quadraticTo(4.0f * sx, 20.5f * sy, 6.0f * sx, 20.5f * sy)
+            primary.lineTo(15.5f * sx, 20.5f * sy)
         }
 
         ObsidianSymbol.SKIP_PREVIOUS -> {
@@ -393,12 +414,12 @@ private fun DrawScope.drawCachedSymbol(
         ObsidianSymbol.ARROW_DOWNWARD,
         ObsidianSymbol.FULLSCREEN,
         ObsidianSymbol.BLUETOOTH_AUDIO,
+        ObsidianSymbol.FAVORITE,
         ObsidianSymbol.CLOSE,
         ObsidianSymbol.CHECK -> {
             drawPath(path = primary, color = tint, style = stroke)
         }
 
-        ObsidianSymbol.FAVORITE,
         ObsidianSymbol.PLAY,
         ObsidianSymbol.NAVIGATION,
         ObsidianSymbol.SEND,
@@ -537,10 +558,18 @@ private fun DrawScope.drawCachedSymbol(
         }
 
         ObsidianSymbol.CONTENT_COPY -> {
-            val r = CornerRadius(w * 0.06f, w * 0.06f)
-            drawRoundRect(tint, Offset(w * 0.34f, h * 0.30f), Size(w * 0.44f, h * 0.50f), r, style = stroke)
-            drawLine(tint, Offset(w * 0.22f, h * 0.66f), Offset(w * 0.22f, h * 0.20f), strokePx, StrokeCap.Round)
-            drawLine(tint, Offset(w * 0.22f, h * 0.20f), Offset(w * 0.64f, h * 0.20f), strokePx, StrokeCap.Round)
+            val sx = w / 24f
+            val sy = h / 24f
+            val r = CornerRadius(2.0f * sx, 2.0f * sy)
+            // Sağ-üst yuvarlatılmış dikdörtgen ön sayfa + sol-alt L arka sayfa
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(8.0f * sx, 2.5f * sy),
+                size = Size(11.5f * sx, 14.0f * sy),
+                cornerRadius = r,
+                style = stroke
+            )
+            drawPath(path = primary, color = tint, style = stroke)
         }
 
         ObsidianSymbol.ADD_CIRCLE -> {

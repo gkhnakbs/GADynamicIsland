@@ -41,6 +41,7 @@ interface MediaTransportActions {
     fun skipToNext()
     fun skipToPrevious()
     fun seekToFraction(fraction: Float)
+    fun toggleFavorite()
     fun openSourceApp()
 }
 
@@ -225,6 +226,20 @@ object IslandServiceBridge {
                 anchorPositionMs = targetPosMs,
                 timelineAnchorRealtimeMs = now,
                 progressFraction = clamped
+            )
+        )
+    }
+
+    fun dispatchMediaToggleFavorite() {
+        val activeHandler = mediaActionsRef?.get()
+        if (activeHandler != null) {
+            activeHandler.toggleFavorite()
+            return
+        }
+        val currentMedia = findActiveMediaPayload() ?: return
+        orchestrator.updateMedia(
+            currentMedia.copy(
+                isFavorite = !currentMedia.isFavorite
             )
         )
     }
@@ -458,7 +473,6 @@ object IslandServiceBridge {
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun sendPendingIntentAllowingBackgroundLaunch(
         context: Context,
         pendingIntent: PendingIntent?
@@ -466,11 +480,10 @@ object IslandServiceBridge {
         if (pendingIntent == null) return false
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val options = ActivityOptions.makeBasic().apply {
-                    setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                val options = ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
                     )
-                }
                 pendingIntent.send(
                     context,
                     0,
