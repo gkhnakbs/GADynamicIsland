@@ -149,6 +149,10 @@ fun IslandSplitMetaballContent(
 
     val currentPrimaryId by rememberUpdatedState(splitState.primary.id)
     val currentSecondaryId by rememberUpdatedState(splitState.secondary.id)
+    val currentIsSplitActive by rememberUpdatedState(isSplitActive)
+    val currentOnExpandPrimary by rememberUpdatedState(onExpandPrimary)
+    val currentOnExpandSecondary by rememberUpdatedState(onExpandSecondary)
+    val currentOnSwapOrder by rememberUpdatedState(onSwapOrder)
 
     Box(modifier = modifier.fillMaxSize()) {
         // =========================================================================
@@ -168,7 +172,7 @@ fun IslandSplitMetaballContent(
                     // Sol ana kapsül genişliği her zaman en fazla 172.dp (CompactWidth) olur;
                     // Compact -> Split geçişinin ilk karesinde 126.dp'ye çökme hatasını tamamen önler.
                     val primaryPillWidthPx = size.width.coerceAtMost(compactWidthPx).coerceAtLeast(0f)
-                    val pillHeightPx = size.height
+                    val pillHeightPx = size.height.coerceAtMost(dropletDiameterPx)
                     val pillCornerRadius = CornerRadius(pillHeightPx * 0.5f, pillHeightPx * 0.5f)
                     val centerY = pillHeightPx * 0.5f
 
@@ -209,7 +213,7 @@ fun IslandSplitMetaballContent(
                     val dropletDiameterPx = dropletDiameterDp.toPx()
                     val dropletRadiusPx = dropletDiameterPx * 0.5f
                     val primaryPillWidthPx = size.width.coerceAtMost(compactWidthPx).coerceAtLeast(0f)
-                    val pillHeightPx = size.height
+                    val pillHeightPx = size.height.coerceAtMost(dropletDiameterPx)
                     val pillCorner = CornerRadius(
                         (pillHeightPx - strokePx) * 0.5f,
                         (pillHeightPx - strokePx) * 0.5f
@@ -260,8 +264,8 @@ fun IslandSplitMetaballContent(
                     }
                     .pointerInput(Unit) {
                         detectTapGestures(
-                            onTap = { onExpandPrimary(currentPrimaryId) },
-                            onLongPress = { onSwapOrder() }
+                            onTap = { currentOnExpandPrimary(currentPrimaryId) },
+                            onLongPress = { currentOnSwapOrder() }
                         )
                     }
                     .padding(
@@ -282,15 +286,15 @@ fun IslandSplitMetaballContent(
             val secondaryIconSize = (dropletDiameterDp - 14.dp).coerceIn(22.dp, 26.dp)
             Box(
                 modifier = Modifier
-                    .size(dropletDiameterDp)
                     .layout { measurable, constraints ->
                         val dPx = dropletDiameterDp.roundToPx()
                         val placeable = measurable.measure(Constraints.fixed(dPx, dPx))
-                        layout(dPx, dPx) {
-                            val primaryPx = constraints.maxWidth.coerceAtMost(compactWidthDp.roundToPx())
-                            val currentGapPx = separationGapDp.value.dp.toPx()
-                            val dropletLeftX = (primaryPx + currentGapPx).roundToInt().coerceAtLeast(0)
-                            placeable.placeRelative(dropletLeftX, 0)
+                        val primaryPx = constraints.maxWidth.coerceAtMost(compactWidthDp.roundToPx())
+                        val currentGapPx = separationGapDp.value.dp.toPx()
+                        val dropletLeftX = (primaryPx + currentGapPx).roundToInt().coerceAtLeast(0)
+                        val topY = ((constraints.maxHeight - dPx) / 2).coerceAtLeast(0)
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            placeable.placeRelative(dropletLeftX, topY)
                         }
                     }
                     .graphicsLayer {
@@ -303,13 +307,13 @@ fun IslandSplitMetaballContent(
                     .pointerInput(Unit) {
                         detectTapGestures(
                             onTap = {
-                                if (isSplitActive) {
-                                    onExpandSecondary(currentSecondaryId)
+                                if (currentIsSplitActive) {
+                                    currentOnExpandSecondary(currentSecondaryId)
                                 }
                             },
                             onLongPress = {
-                                if (isSplitActive) {
-                                    onSwapOrder()
+                                if (currentIsSplitActive) {
+                                    currentOnSwapOrder()
                                 }
                             }
                         )

@@ -338,6 +338,8 @@ object IslandServiceBridge {
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var speakerRoutingJob: Job? = null
+    @Volatile
+    private var pendingSpeakerphoneOnAnswer: Boolean = false
 
     /**
      * Gelen aramayı normal (ahize) veya hoparlör açık (Speakerphone) modda yanıtlar.
@@ -352,6 +354,7 @@ object IslandServiceBridge {
         enableSpeakerphone: Boolean
     ) {
         val appContext = context.applicationContext ?: context
+        pendingSpeakerphoneOnAnswer = enableSpeakerphone
 
         // 1. Bildirim PendingIntent'ini BAL izniyle tetikle + TelecomManager üzerinden yanıtla
         sendPendingIntentAllowingBackgroundLaunch(appContext, call.acceptIntent)
@@ -365,11 +368,23 @@ object IslandServiceBridge {
         speakerRoutingJob?.cancel()
         applySpeakerphoneRoute(appContext, enableSpeakerphone)
         if (enableSpeakerphone) {
-            speakerRoutingJob = bridgeScope.launch {
-                delay(350L)
-                applySpeakerphoneRoute(appContext, true)
-                delay(500L)
-                applySpeakerphoneRoute(appContext, true)
+            speakerRoutingJob = bridgeScope.launch(Dispatchers.Main) {
+                val audioManager = appContext.getSystemService(AudioManager::class.java)
+                repeat(20) {
+                    delay(200L)
+                    val mode = audioManager?.mode
+                    val isInCallAudio = mode == AudioManager.MODE_IN_CALL ||
+                        mode == AudioManager.MODE_IN_COMMUNICATION
+                    applySpeakerphoneRoute(appContext, true)
+                    if (pendingSpeakerphoneOnAnswer && isInCallAudio) {
+                        val speakerPi = orchestrator.currentCall?.speakerIntent ?: call.speakerIntent
+                        if (speakerPi != null) {
+                            pendingSpeakerphoneOnAnswer = false
+                            sendPendingIntentAllowingBackgroundLaunch(appContext, speakerPi)
+                        }
+                    }
+                }
+                pendingSpeakerphoneOnAnswer = false
             }
         }
 
@@ -388,6 +403,19 @@ object IslandServiceBridge {
         orchestrator.collapseToCompact()
     }
 
+    internal fun onOngoingCallNotificationUpdated(
+        context: Context,
+        call: IslandPayload.IncomingCall
+    ) {
+        if (!pendingSpeakerphoneOnAnswer) return
+        val appContext = context.applicationContext ?: context
+        if (call.speakerIntent != null) {
+            pendingSpeakerphoneOnAnswer = false
+            sendPendingIntentAllowingBackgroundLaunch(appContext, call.speakerIntent)
+        }
+        applySpeakerphoneRoute(appContext, true)
+    }
+
     /**
      * Aktif görüşme sırasında hoparlör (Speakerphone) durumunu açıp kapatır.
      */
@@ -397,7 +425,11 @@ object IslandServiceBridge {
     ) {
         val appContext = context.applicationContext ?: context
         val nextSpeakerState = !call.isSpeakerphoneOn
+        pendingSpeakerphoneOnAnswer = false
         speakerRoutingJob?.cancel()
+        if (call.speakerIntent != null) {
+            sendPendingIntentAllowingBackgroundLaunch(appContext, call.speakerIntent)
+        }
         applySpeakerphoneRoute(appContext, nextSpeakerState)
 
         val activeCall = orchestrator.currentCall ?: call
@@ -418,6 +450,7 @@ object IslandServiceBridge {
         call: IslandPayload.IncomingCall
     ) {
         val appContext = context.applicationContext ?: context
+        pendingSpeakerphoneOnAnswer = false
         speakerRoutingJob?.cancel()
         sendPendingIntentAllowingBackgroundLaunch(appContext, call.declineIntent)
         runCatching {
@@ -426,6 +459,13 @@ object IslandServiceBridge {
             telecom?.endCall()
         }
         orchestrator.updateCall(null)
+    }
+
+    fun dispatchOpenNavigationApp(context: Context, navigation: IslandPayload.Navigation) {
+        val intent = navigation.contentIntent ?: return
+        val appContext = context.applicationContext ?: context
+        sendPendingIntentAllowingBackgroundLaunch(appContext, intent)
+        orchestrator.collapseToCompact()
     }
 
     /**

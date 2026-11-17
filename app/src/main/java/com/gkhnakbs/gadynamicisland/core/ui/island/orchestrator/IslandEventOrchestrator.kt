@@ -65,6 +65,7 @@ sealed interface IslandPayload {
         val acceptIntent: PendingIntent? = null,
         val declineIntent: PendingIntent? = null,
         val contentIntent: PendingIntent? = null,
+        val speakerIntent: PendingIntent? = null,
         override val priority: IslandPriority = IslandPriority.CRITICAL_CALL,
         override val accentColor: Color = ObsidianColors.AccentEmerald,
         override val autoExpandOnArrival: Boolean = true
@@ -90,6 +91,8 @@ sealed interface IslandPayload {
         val maneuverDistance: String,
         val instruction: String,
         val etaText: String? = null,
+        val remainingDistance: String? = null,
+        val arrivalTime: String? = null,
         val turnIcon: ImageBitmap? = null,
         val contentIntent: PendingIntent? = null,
         override val priority: IslandPriority = IslandPriority.NAVIGATION,
@@ -377,13 +380,16 @@ class IslandEventOrchestrator(
                     requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus
                 )
             }
-        } else if (!call.isOngoing && (prev == null || prev.id != call.id || prev.isOngoing)) {
-            // Yeni gelen (henüz yanıtlanmamış) aramalarda önceki çağrıdan kalan MIN_ veya dismissed durumunu sıfırla
-            controlState.update { state ->
-                state.copy(
-                    expandedId = if (state.expandedId == "MIN_${call.id}") null else state.expandedId,
-                    dismissedIds = state.dismissedIds - call.id
-                )
+        } else {
+            watchdogJob?.cancel()
+            if (!call.isOngoing && call.autoExpandOnArrival && (prev == null || prev.id != call.id)) {
+                // Yeni gelen (henüz yanıtlanmamış) aramalarda önceki çağrıdan kalan MIN_ veya dismissed durumunu sıfırla
+                controlState.update { state ->
+                    state.copy(
+                        expandedId = if (state.expandedId == "MIN_${call.id}") null else state.expandedId,
+                        dismissedIds = state.dismissedIds - call.id
+                    )
+                }
             }
         }
     }

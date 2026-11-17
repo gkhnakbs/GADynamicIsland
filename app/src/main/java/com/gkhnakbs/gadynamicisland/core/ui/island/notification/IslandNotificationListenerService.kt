@@ -11,6 +11,7 @@ import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -21,7 +22,10 @@ import kotlinx.coroutines.launch
  */
 class IslandNotificationListenerService : NotificationListenerService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val serviceScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default.limitedParallelism(1)
+    )
     private val parser = RichNotificationParser()
     private var mediaControllerManager: IslandMediaControllerManager? = null
 
@@ -72,6 +76,7 @@ class IslandNotificationListenerService : NotificationListenerService() {
         if (sbn.packageName == packageName) return
 
         val notification = sbn.notification ?: return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         // Medya bildirimleri doğrudan IslandMediaControllerManager tarafından ele alınır
         val template = notification.extras?.getString(Notification.EXTRA_TEMPLATE).orEmpty()
         if (template.contains("MediaStyle")) return
@@ -118,23 +123,60 @@ class IslandNotificationListenerService : NotificationListenerService() {
             is IslandPayload.IncomingCall -> {
                 activeKeySlotMap[key] = PayloadSlot.CALL
                 val existingCall = orchestrator.currentCall
-                val justTransitionedToOngoing = existingCall != null && !existingCall.isOngoing && parsed.isOngoing
-                val mergedCall = if (existingCall != null && parsed.isOngoing) {
-                    val startEpoch = when {
-                        justTransitionedToOngoing -> System.currentTimeMillis()
-                        existingCall.callStartEpochMillis > 0L -> existingCall.callStartEpochMillis
-                        else -> parsed.callStartEpochMillis
+                val isDeviceRinging = parser.isSystemCallRinging(applicationContext)
+
+                val mergedCall = when {
+                    existingCall != null && !existingCall.isOngoing && isDeviceRinging && parsed.isOngoing -> {
+                        // Telefon hâlâ çalarken yan/yardımcı bir çağrı bildirimi gelirse gelen arama durumunu koru
+                        existingCall.copy(
+                            callerName = parsed.callerName.ifEmpty { existingCall.callerName },
+                            avatar = parsed.avatar ?: existingCall.avatar,
+                            acceptIntent = parsed.acceptIntent ?: existingCall.acceptIntent,
+                            declineIntent = parsed.declineIntent ?: existingCall.declineIntent,
+                            speakerIntent = parsed.speakerIntent ?: existingCall.speakerIntent,
+                            isOngoing = false,
+                            callStartEpochMillis = 0L,
+                            autoExpandOnArrival = true
+                        )
                     }
-                    parsed.copy(
-                        isSpeakerphoneOn = existingCall.isSpeakerphoneOn,
-                        callStartEpochMillis = startEpoch,
-                        statusText = if (existingCall.isSpeakerphoneOn) "Hoparlör Açık" else parsed.statusText,
-                        autoExpandOnArrival = false
-                    )
-                } else {
-                    parsed
+                    existingCall != null && existingCall.isOngoing && !isDeviceRinging -> {
+                        // Görüşme zaten aktif/başlatılmışsa asla tekrar Gelen Arama'ya (Expanded) döndürme
+                        val startEpoch = when {
+                            existingCall.callStartEpochMillis > 0L -> existingCall.callStartEpochMillis
+                            parsed.callStartEpochMillis > 0L -> System.currentTimeMillis()
+                            else -> 0L
+                        }
+                        parsed.copy(
+                            isOngoing = true,
+                            isSpeakerphoneOn = existingCall.isSpeakerphoneOn,
+                            callStartEpochMillis = startEpoch,
+                            statusText = if (existingCall.isSpeakerphoneOn) "Hoparlör Açık" else parsed.statusText,
+                            speakerIntent = parsed.speakerIntent ?: existingCall.speakerIntent,
+                            autoExpandOnArrival = false
+                        )
+                    }
+                    existingCall != null && parsed.isOngoing -> {
+                        val startEpoch = when {
+                            !existingCall.isOngoing -> System.currentTimeMillis()
+                            existingCall.callStartEpochMillis > 0L -> existingCall.callStartEpochMillis
+                            else -> parsed.callStartEpochMillis
+                        }
+                        parsed.copy(
+                            isSpeakerphoneOn = existingCall.isSpeakerphoneOn,
+                            callStartEpochMillis = startEpoch,
+                            statusText = if (existingCall.isSpeakerphoneOn) "Hoparlör Açık" else parsed.statusText,
+                            speakerIntent = parsed.speakerIntent ?: existingCall.speakerIntent,
+                            autoExpandOnArrival = false
+                        )
+                    }
+                    else -> parsed
                 }
+
+                val justTransitionedToOngoing = existingCall != null && !existingCall.isOngoing && mergedCall.isOngoing
                 orchestrator.updateCall(mergedCall)
+                if (justTransitionedToOngoing || (existingCall != null && existingCall.isOngoing && mergedCall.isOngoing)) {
+                    IslandServiceBridge.onOngoingCallNotificationUpdated(applicationContext, mergedCall)
+                }
                 if (justTransitionedToOngoing) {
                     orchestrator.collapseToCompact()
                 }
@@ -150,10 +192,12 @@ class IslandNotificationListenerService : NotificationListenerService() {
                 orchestrator.updateTimer(parsed)
             }
 
-            is IslandPayload.Delivery -> {
+            is IslandPayload.Delivery -> Unit /* Geçici olarak devre dışı bırakıldı
+            {
                 activeKeySlotMap[key] = PayloadSlot.DELIVERY
                 orchestrator.updateDelivery(parsed)
             }
+            */
 
             is IslandPayload.TransientSystemAlert -> {
                 activeKeySlotMap[key] = PayloadSlot.TRANSIENT
@@ -175,6 +219,8 @@ class IslandNotificationListenerService : NotificationListenerService() {
         hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_TEXT)?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.hashCode() ?: 0)
+        hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.hashCode() ?: 0)
+        hash = 31 * hash + (extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.hashCode() ?: 0)
         hash = 31 * hash + (extras.getCharSequence(RichNotificationParser.KEY_SHORT_CRITICAL_TEXT)?.hashCode() ?: 0)
         @Suppress("DEPRECATION")
         val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)

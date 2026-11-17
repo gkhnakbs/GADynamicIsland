@@ -1,6 +1,8 @@
 package com.gkhnakbs.gadynamicisland
 
+import android.media.AudioManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
+import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.HardwareTelemetryManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.TorchTelemetryState
 import com.gkhnakbs.gadynamicisland.core.ui.island.media.AlbumArtPaletteCache
 import com.gkhnakbs.gadynamicisland.core.ui.island.media.MediaTimelineAnchor
@@ -10,6 +12,7 @@ import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.WindowBoundsProfile
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandTransitionKinematics
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -172,6 +175,20 @@ class IslandEventOrchestratorTest {
         assertEquals("250 m", nav.maneuverDistance)
         assertEquals("Sağa dönün", nav.instruction)
         assertEquals("14 dk", nav.etaText)
+        assertEquals("19:45", nav.arrivalTime)
+
+        val fullNav = parser.parseNavigationPayload(
+            id = "maps_2",
+            title = "110 m - İnönü Cd.",
+            body = "Sola dönün",
+            subText = "12 dk • 8,4 km • 20:35 varış",
+            shortCriticalText = ""
+        )
+        assertEquals("110 m", fullNav.maneuverDistance)
+        assertEquals("Sola dönün", fullNav.instruction)
+        assertEquals("12 dk", fullNav.etaText)
+        assertEquals("8,4 km", fullNav.remainingDistance)
+        assertEquals("20:35", fullNav.arrivalTime)
     }
 
     @Test
@@ -378,6 +395,95 @@ class IslandEventOrchestratorTest {
         )
         orchestrator.updateCall(answeredCall)
         assertTrue(orchestrator.uiState.value is IslandUiState.Compact)
+
+        // Outgoing dialing call -> isOngoing = true, autoExpandOnArrival = false, dialing = true (no timer yet)
+        assertEquals(
+            true,
+            parser.inferIsOngoingCall(
+                callType = 2, // CALL_TYPE_ONGOING
+                hasExplicitAnswer = false,
+                showChronometer = false,
+                body = "Çalıyor...",
+                subText = "",
+                isDeviceInActiveCall = true,
+                isDeviceRinging = false
+            )
+        )
+        assertEquals(
+            true,
+            parser.isOutgoingDialingCall(
+                callType = 2,
+                hasExplicitAnswer = false,
+                showChronometer = false,
+                body = "Aranıyor...",
+                subText = "",
+                isDeviceRinging = false
+            )
+        )
+        // Outgoing call connected -> showChronometer = true and no dialing keyword -> dialing = false (timer starts)
+        assertEquals(
+            false,
+            parser.isOutgoingDialingCall(
+                callType = 2,
+                hasExplicitAnswer = false,
+                showChronometer = true,
+                body = "00:01",
+                subText = "",
+                isDeviceRinging = false
+            )
+        )
+        // Outgoing dialing call stays Compact (never auto-expands) even when connected
+        val outgoingOrchestrator = IslandEventOrchestrator(CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        val outgoingDialing = IslandPayload.IncomingCall(
+            id = "call_out",
+            callerName = "Mehmet Demir",
+            appName = "Telefon",
+            statusText = "Aranıyor...",
+            isOngoing = true,
+            callStartEpochMillis = 0L,
+            autoExpandOnArrival = false
+        )
+        outgoingOrchestrator.updateCall(outgoingDialing)
+        assertTrue(outgoingOrchestrator.uiState.value is IslandUiState.Compact)
+        outgoingOrchestrator.updateCall(
+            outgoingDialing.copy(statusText = "Görüşme Aktif", callStartEpochMillis = 5000L)
+        )
+        assertTrue(outgoingOrchestrator.uiState.value is IslandUiState.Compact)
+
+        // Incoming ringing device MUST force isOngoing = false even if notification reports CALL_TYPE_ONGOING
+        assertEquals(
+            false,
+            parser.inferIsOngoingCall(
+                callType = 2,
+                hasExplicitAnswer = false,
+                showChronometer = true,
+                body = "00:01",
+                subText = "",
+                isDeviceInActiveCall = false,
+                isDeviceRinging = true
+            )
+        )
+    }
+
+    @Test
+    fun `HardwareTelemetryManager builds distinct ringer mode alerts for silent vibrate and normal`() {
+        val silent = HardwareTelemetryManager.buildRingerModeAlert(AudioManager.RINGER_MODE_SILENT)
+        assertEquals("hw_ringer_silent", silent.id)
+        assertEquals("Sessiz Mod", silent.title)
+        assertEquals("Sessiz", silent.badgeText)
+        assertEquals(ObsidianColors.AccentCoral, silent.accentColor)
+
+        val vibrate = HardwareTelemetryManager.buildRingerModeAlert(AudioManager.RINGER_MODE_VIBRATE)
+        assertEquals("hw_ringer_vibrate", vibrate.id)
+        assertEquals("Titreşim Modu", vibrate.title)
+        assertEquals("Titreşim", vibrate.badgeText)
+        assertEquals(ObsidianColors.AccentAmber, vibrate.accentColor)
+
+        val normal = HardwareTelemetryManager.buildRingerModeAlert(AudioManager.RINGER_MODE_NORMAL)
+        assertEquals("hw_ringer_normal", normal.id)
+        assertEquals("Sesli Mod", normal.title)
+        assertEquals("Sesli", normal.badgeText)
+        assertEquals(ObsidianColors.AccentEmerald, normal.accentColor)
     }
 
     @Test

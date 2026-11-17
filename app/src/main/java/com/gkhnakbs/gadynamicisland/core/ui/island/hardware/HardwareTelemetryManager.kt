@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.Build
 import androidx.compose.runtime.Immutable
@@ -14,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.max
@@ -51,8 +53,12 @@ class HardwareTelemetryManager(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 ) {
     private val batteryManager: BatteryManager? = context.getSystemService(BatteryManager::class.java)
+    private val audioManager: AudioManager? = context.getSystemService(AudioManager::class.java)
     private var isReceiverRegistered = false
     private var powerSampleJob: Job? = null
+
+    @Volatile
+    private var lastReportedRingerMode: Int = -1
 
     // Cihaz MAC Adresi -> Son bildirilen pil yüzdesi (Gereksiz yayın tekrarlarını önlemek için)
     private val lastReportedBtBatteryMap = ConcurrentHashMap<String, Int>()
@@ -75,6 +81,11 @@ class HardwareTelemetryManager(
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
                     handleBluetoothBatteryChanged(intent, isNewConnection = true)
                 }
+
+                AudioManager.RINGER_MODE_CHANGED_ACTION,
+                ACTION_INTERNAL_RINGER_MODE_CHANGED -> {
+                    handleRingerModeChanged(intent, isInitialStickyBroadcast)
+                }
             }
         }
     }
@@ -83,11 +94,15 @@ class HardwareTelemetryManager(
         torchController.start()
         if (isReceiverRegistered) return
 
+        lastReportedRingerMode = runCatching { audioManager?.ringerMode ?: -1 }.getOrDefault(-1)
+
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
             addAction(ACTION_BLUETOOTH_BATTERY_LEVEL_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
+            addAction(ACTION_INTERNAL_RINGER_MODE_CHANGED)
         }
 
         // Sistem donanım yayınlarını alabilmek için RECEIVER_EXPORTED bayrağı kullanılır
@@ -238,11 +253,65 @@ class HardwareTelemetryManager(
         }.getOrDefault("Bluetooth Kulaklık")
     }
 
+    internal fun handleRingerModeChanged(intent: Intent, isSticky: Boolean) {
+        val newMode = intent.getIntExtra(
+            AudioManager.EXTRA_RINGER_MODE,
+            runCatching { audioManager?.ringerMode ?: -1 }.getOrDefault(-1)
+        )
+        if (newMode != AudioManager.RINGER_MODE_SILENT &&
+            newMode != AudioManager.RINGER_MODE_VIBRATE &&
+            newMode != AudioManager.RINGER_MODE_NORMAL
+        ) {
+            return
+        }
+        val previous = lastReportedRingerMode
+        lastReportedRingerMode = newMode
+        if (isSticky || previous == -1 || previous == newMode) {
+            return
+        }
+        orchestrator.postTransientAlert(buildRingerModeAlert(newMode))
+    }
+
+    internal fun buildRingerModeAlert(ringerMode: Int): IslandPayload.TransientSystemAlert {
+        return Companion.buildRingerModeAlert(ringerMode)
+    }
+
     companion object {
         const val ACTION_BLUETOOTH_BATTERY_LEVEL_CHANGED =
             "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
         const val EXTRA_BLUETOOTH_BATTERY_LEVEL =
             "android.bluetooth.device.extra.BATTERY_LEVEL"
+        const val ACTION_INTERNAL_RINGER_MODE_CHANGED =
+            "android.media.INTERNAL_RINGER_MODE_CHANGED_ACTION"
+
+        fun buildRingerModeAlert(ringerMode: Int): IslandPayload.TransientSystemAlert {
+            return when (ringerMode) {
+                AudioManager.RINGER_MODE_SILENT -> IslandPayload.TransientSystemAlert(
+                    id = "hw_ringer_silent",
+                    title = "Sessiz Mod",
+                    subtitle = "Zil ve bildirim sesleri susturuldu",
+                    badgeText = "Sessiz",
+                    durationMillis = 3000L,
+                    accentColor = ObsidianColors.AccentCoral
+                )
+                AudioManager.RINGER_MODE_VIBRATE -> IslandPayload.TransientSystemAlert(
+                    id = "hw_ringer_vibrate",
+                    title = "Titreşim Modu",
+                    subtitle = "Aramalar ve bildirimler titreşimde",
+                    badgeText = "Titreşim",
+                    durationMillis = 3000L,
+                    accentColor = ObsidianColors.AccentAmber
+                )
+                else -> IslandPayload.TransientSystemAlert(
+                    id = "hw_ringer_normal",
+                    title = "Sesli Mod",
+                    subtitle = "Zil ve bildirim sesleri açık",
+                    badgeText = "Sesli",
+                    durationMillis = 3000L,
+                    accentColor = ObsidianColors.AccentEmerald
+                )
+            }
+        }
 
         private const val EXTRA_MAX_CHARGING_CURRENT = "max_charging_current"
         private const val EXTRA_MAX_CHARGING_VOLTAGE = "max_charging_voltage"

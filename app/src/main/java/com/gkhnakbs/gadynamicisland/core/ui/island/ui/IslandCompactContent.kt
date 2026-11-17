@@ -191,7 +191,7 @@ fun IslandCompactContent(
                 }
 
                 is IslandPayload.IncomingCall -> {
-                    if (payload.isOngoing) {
+                    if (payload.isOngoing && payload.callStartEpochMillis > 0L) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -205,7 +205,7 @@ fun IslandCompactContent(
                             )
                         }
                     } else {
-                        // Arama henüz yanıtlanmadıysa (beklerken/çalarken) kompakt görünümde süre GÖSTERİLMEZ, yalnızca ses dalgası gösterilir
+                        // Arama henüz yanıtlanmadıysa (gelen veya giden çalarken) kompakt görünümde süre GÖSTERİLMEZ, yalnızca ses dalgası gösterilir
                         DynamicColorAudioWaveform(
                             accentColor = payload.accentColor,
                             isPlaying = true,
@@ -412,6 +412,12 @@ fun IslandPayloadBadgeIcon(
                 when {
                     payload.id == "hw_torch_control" || payload.id == "hardware_torch_card" ->
                         ObsidianSymbol.FLASHLIGHT_ON
+                    payload.id == "hw_ringer_normal" ->
+                        ObsidianSymbol.VOLUME_UP
+                    payload.id.startsWith("hw_ringer_") || payload.id.startsWith("ringer_") ->
+                        ObsidianSymbol.NOTIFICATIONS_OFF
+                    payload.id.startsWith("hw_bt_") || payload.id.startsWith("buds_") ->
+                        ObsidianSymbol.HEADPHONES
                     payload.badgeText.contains("✓") ->
                         ObsidianSymbol.CHECK
                     !payload.copyableText.isNullOrBlank() ->
@@ -550,7 +556,7 @@ private fun CompactCallAvatarBadge(
  */
 @Composable
 private fun CompactLiveCallDurationText(call: IslandPayload.IncomingCall) {
-    if (!call.isOngoing) return
+    if (!call.isOngoing || call.callStartEpochMillis <= 0L) return
 
     val anchorEpoch = remember(call.id, call.callStartEpochMillis) {
         call.callStartEpochMillis.takeIf { it > 0L } ?: System.currentTimeMillis()

@@ -592,6 +592,7 @@ internal fun ExpandedNavigationCard(
     navigation: IslandPayload.Navigation,
     orchestrator: IslandEventOrchestrator
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.SpaceBetween
@@ -603,7 +604,17 @@ internal fun ExpandedNavigationCard(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .pointerInput(navigation.id, navigation.contentIntent) {
+                        if (navigation.contentIntent != null) {
+                            detectTapGestures(
+                                onTap = {
+                                    IslandServiceBridge.dispatchOpenNavigationApp(context, navigation)
+                                }
+                            )
+                        }
+                    },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -669,28 +680,53 @@ internal fun ExpandedNavigationCard(
             }
         }
 
-        // Alt Satır: Telemetry Chip Strip ("14 dk", "8,4 km", "19:45 ETA") + Kapat Butonu
+        // Alt Satır: Telemetry Chip Strip (Gerçek kalan süre, kalan km, varış saati) + Kapat Butonu
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val hasAnyTelemetry = !navigation.etaText.isNullOrBlank() ||
+                !navigation.remainingDistance.isNullOrBlank() ||
+                !navigation.arrivalTime.isNullOrBlank()
+
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TelemetryChipPill(
-                    text = navigation.etaText ?: "14 dk",
-                    textColor = ObsidianColors.PrimaryContainer
-                )
-                TelemetryChipPill(
-                    text = "8,4 km",
-                    textColor = ObsidianColors.OnSurfaceVariant
-                )
-                TelemetryChipPill(
-                    text = "19:45 ETA",
-                    textColor = ObsidianColors.OnSurface
-                )
+                if (!navigation.etaText.isNullOrBlank()) {
+                    TelemetryChipPill(
+                        text = navigation.etaText,
+                        textColor = ObsidianColors.PrimaryContainer
+                    )
+                }
+                if (!navigation.remainingDistance.isNullOrBlank()) {
+                    TelemetryChipPill(
+                        text = navigation.remainingDistance,
+                        textColor = ObsidianColors.OnSurfaceVariant
+                    )
+                }
+                val arrival = navigation.arrivalTime
+                if (!arrival.isNullOrBlank() && arrival != navigation.etaText) {
+                    val arrivalLabel = if (
+                        arrival.contains("ETA", ignoreCase = true) ||
+                        arrival.contains("varış", ignoreCase = true)
+                    ) {
+                        arrival
+                    } else {
+                        "$arrival Varış"
+                    }
+                    TelemetryChipPill(
+                        text = arrivalLabel,
+                        textColor = ObsidianColors.OnSurface
+                    )
+                }
+                if (!hasAnyTelemetry) {
+                    TelemetryChipPill(
+                        text = navigation.maneuverDistance,
+                        textColor = ObsidianColors.PrimaryContainer
+                    )
+                }
             }
 
             // Sağ Alt: Rotayı Bitir (Close) Kırmızı Dairesel Buton
@@ -819,11 +855,13 @@ internal fun ExpandedIncomingCallCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (call.isOngoing) {
+                    if (call.isOngoing && call.callStartEpochMillis > 0L) {
                         OngoingCallDurationText(call = call)
                     } else {
                         Text(
-                            text = call.statusText.ifBlank { "Gelen Arama • Çalıyor..." },
+                            text = call.statusText.ifBlank {
+                                if (call.isOngoing) "Aranıyor..." else "Gelen Arama • Çalıyor..."
+                            },
                             color = ObsidianColors.PrimaryContainer,
                             style = ObsidianTypography.LabelSmTabular,
                             maxLines = 1,

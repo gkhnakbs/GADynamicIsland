@@ -42,6 +42,8 @@ class RichNotificationParser(
         var text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+        val infoText = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString()?.trim().orEmpty()
+        val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim().orEmpty()
         val messagingText = extractLatestMessagingText(extras)
         val messagingSender = extractLatestMessagingSender(extras)
         val tickerText = notification.tickerText?.toString()?.trim().orEmpty()
@@ -50,13 +52,14 @@ class RichNotificationParser(
         val shortCriticalText = extras.getCharSequence(KEY_SHORT_CRITICAL_TEXT)?.toString()?.trim().orEmpty()
 
         var scrapedTurnIcon: ImageBitmap? = null
+        var scrapedContent = ScrapedRemoteContent()
 
         // Extras boşsa RemoteViews View hiyerarşisinden kazıma (Fallback Scraping)
         if (title.isEmpty() && text.isEmpty() && messagingText.isEmpty()) {
-            val scraped = scrapeRemoteViews(context, pkg, notification)
-            title = scraped.firstText
-            text = scraped.secondText
-            scrapedTurnIcon = scraped.primaryIcon
+            scrapedContent = scrapeRemoteViews(context, pkg, notification)
+            title = scrapedContent.firstText
+            text = scrapedContent.secondText
+            scrapedTurnIcon = scrapedContent.primaryIcon
         }
 
         if (title.isEmpty() && messagingSender.isNotEmpty()) {
@@ -91,18 +94,25 @@ class RichNotificationParser(
 
             val actionDecline = actions.firstOrNull { isDeclineAction(it.title?.toString()) }?.actionIntent
             val actionAccept = actions.firstOrNull { isAcceptAction(it.title?.toString()) }?.actionIntent
+            val actionSpeaker = actions.firstOrNull { isSpeakerAction(it.title?.toString()) }?.actionIntent
 
             val declineIntent = styleDeclineIntent
                 ?: styleHangUpIntent
                 ?: actionDecline
                 ?: actions.firstOrNull()?.actionIntent
 
-            val fallbackAcceptAction = actions.firstOrNull { action ->
-                action.actionIntent != null &&
-                    action.actionIntent != declineIntent &&
-                    !isDeclineAction(action.title?.toString()) &&
-                    !isReplyAction(action.title?.toString())
-            }?.actionIntent
+            val fallbackAcceptAction = if (actions.size >= 2 && actionDecline != null) {
+                actions.firstOrNull { action ->
+                    val label = action.title?.toString()
+                    action.actionIntent != null &&
+                        action.actionIntent != declineIntent &&
+                        !isDeclineAction(label) &&
+                        !isReplyAction(label) &&
+                        !isSpeakerAction(label)
+                }?.actionIntent
+            } else {
+                null
+            }
 
             val acceptIntent = styleAnswerIntent
                 ?: actionAccept
@@ -113,6 +123,7 @@ class RichNotificationParser(
             val callType = extras.getInt(Notification.EXTRA_CALL_TYPE, -1)
             val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
             val hasExplicitAnswer = styleAnswerIntent != null || actionAccept != null
+            val isDeviceRinging = isSystemCallRinging(context)
             val isDeviceInActiveCall = isSystemCallOffHook(context)
             val isOngoing = inferIsOngoingCall(
                 callType = callType,
@@ -121,10 +132,20 @@ class RichNotificationParser(
                 body = effectiveBody,
                 subText = subText,
                 title = title,
-                isDeviceInActiveCall = isDeviceInActiveCall
+                isDeviceInActiveCall = isDeviceInActiveCall,
+                isDeviceRinging = isDeviceRinging
+            )
+            val isDialingOutgoing = isOngoing && isOutgoingDialingCall(
+                callType = callType,
+                hasExplicitAnswer = hasExplicitAnswer,
+                showChronometer = showChronometer,
+                body = effectiveBody,
+                subText = subText,
+                title = title,
+                isDeviceRinging = isDeviceRinging
             )
 
-            val callStartEpoch = if (isOngoing) {
+            val callStartEpoch = if (isOngoing && !isDialingOutgoing) {
                 notification.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
             } else {
                 0L
@@ -148,18 +169,32 @@ class RichNotificationParser(
                 acceptIntent = acceptIntent,
                 declineIntent = declineIntent,
                 contentIntent = notification.contentIntent ?: notification.fullScreenIntent,
+                speakerIntent = actionSpeaker,
                 autoExpandOnArrival = !isOngoing
             )
         }
 
         // 2. Navigasyon (Google Maps, Yandex, Waze veya CATEGORY_NAVIGATION)
         if (isNavigationNotification(pkg, notification.category)) {
-            val turnIcon = scrapedTurnIcon ?: iconCache.getOrLoad(context, pkg, largeIcon)
+            val navScraped = if (subText.isEmpty() || scrapedTurnIcon == null) {
+                if (scrapedContent.allTexts.isNotEmpty() && scrapedContent.primaryIcon != null) {
+                    scrapedContent
+                } else {
+                    scrapeRemoteViews(context, pkg, notification)
+                }
+            } else {
+                scrapedContent
+            }
+            val turnIcon = scrapedTurnIcon ?: navScraped.primaryIcon ?: iconCache.getOrLoad(context, pkg, largeIcon)
+            val extraScrapedText = navScraped.allTexts.drop(2).joinToString(" • ")
+            val effectiveSubText = listOf(subText, infoText, summaryText, extraScrapedText)
+                .filter { it.isNotBlank() }
+                .joinToString(" • ")
             return parseNavigationPayload(
                 id = id,
                 title = title,
                 body = effectiveBody,
-                subText = subText,
+                subText = effectiveSubText,
                 shortCriticalText = shortCriticalText,
                 turnIcon = turnIcon,
                 contentIntent = notification.contentIntent
@@ -208,7 +243,8 @@ class RichNotificationParser(
             )
         }
 
-        // 5. Canlı Teslimat & Android 15/16 ProgressStyle
+        // 5. Canlı Teslimat & Android 15/16 ProgressStyle (Reklam bildirimlerinin yanlış algılanmasını önlemek için geçici olarak devre dışı)
+        /*
         if (isDeliveryOrProgressNotification(pkg, notification, extras, title, effectiveBody)) {
             val trackerIconObj = resolveProgressTrackerIcon(extras)
             val trackerBitmap = iconCache.getOrLoad(context, pkg, trackerIconObj)
@@ -225,6 +261,7 @@ class RichNotificationParser(
                 trackerIcon = trackerBitmap
             )
         }
+        */
 
         return null
     }
@@ -260,9 +297,13 @@ class RichNotificationParser(
         }
         val instruction = rawInstruction.ifEmpty { "Rota üzerinde ilerleyin" }
 
-        // Kalan süre ("14 dk") veya varış saati ("19:45")
+        // Kalan süre ("14 dk"), kalan toplam mesafe ("8,4 km") ve varış saati ("19:45")
         val durationEta = DURATION_REGEX.find(subText)?.value
             ?: DURATION_REGEX.find(combined)?.value
+        val remainingDistance = DISTANCE_REGEX.find(subText)?.value
+            ?: DISTANCE_REGEX.findAll(combined)
+                .firstOrNull { !it.value.equals(maneuverDistance, ignoreCase = true) }
+                ?.value
         val arrivalClock = CLOCK_TIME_REGEX.find(subText)?.value
             ?: CLOCK_TIME_REGEX.find(combined)?.value
 
@@ -278,6 +319,8 @@ class RichNotificationParser(
             maneuverDistance = maneuverDistance,
             instruction = instruction,
             etaText = etaText,
+            remainingDistance = remainingDistance,
+            arrivalTime = arrivalClock,
             turnIcon = turnIcon,
             contentIntent = contentIntent
         )
@@ -368,6 +411,7 @@ class RichNotificationParser(
             var foundIcon: ImageBitmap? = null
 
             fun traverse(view: View) {
+                if (view.visibility != View.VISIBLE) return
                 when (view) {
                     is TextView -> {
                         val str = view.text?.toString()?.trim()
@@ -376,8 +420,9 @@ class RichNotificationParser(
                         }
                     }
                     is ImageView -> {
-                        if (foundIcon == null && view.drawable != null && view.width >= 24) {
-                            foundIcon = iconCache.getOrLoadFromDrawable(packageName, view.drawable)
+                        val drawable = view.drawable
+                        if (foundIcon == null && drawable != null && (drawable.intrinsicWidth >= 16 || view.width >= 16)) {
+                            foundIcon = iconCache.getOrLoadFromDrawable(packageName, drawable)
                         }
                     }
                     is ViewGroup -> {
@@ -392,7 +437,8 @@ class RichNotificationParser(
             ScrapedRemoteContent(
                 firstText = texts.getOrNull(0).orEmpty(),
                 secondText = texts.getOrNull(1).orEmpty(),
-                primaryIcon = foundIcon
+                primaryIcon = foundIcon,
+                allTexts = texts
             )
         }.getOrDefault(ScrapedRemoteContent())
     }
@@ -400,7 +446,8 @@ class RichNotificationParser(
     private data class ScrapedRemoteContent(
         val firstText: String = "",
         val secondText: String = "",
-        val primaryIcon: ImageBitmap? = null
+        val primaryIcon: ImageBitmap? = null,
+        val allTexts: List<String> = emptyList()
     )
 
     private fun isIncomingCallNotification(notification: Notification, extras: Bundle): Boolean {
@@ -666,22 +713,36 @@ class RichNotificationParser(
     }
 
     @Suppress("DEPRECATION")
+    internal fun isSystemCallRinging(context: Context): Boolean {
+        val telephonyRinging = runCatching {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            tm?.callState == TelephonyManager.CALL_STATE_RINGING
+        }.getOrDefault(false)
+        if (telephonyRinging) return true
+
+        return runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.mode == AudioManager.MODE_RINGTONE
+        }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
     private fun isSystemCallOffHook(context: Context): Boolean {
-        val audioState = runCatching {
+        val telephonyState = runCatching {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            when (tm?.callState) {
+                TelephonyManager.CALL_STATE_RINGING -> false
+                TelephonyManager.CALL_STATE_OFFHOOK -> true
+                else -> null
+            }
+        }.getOrNull()
+        if (telephonyState != null) return telephonyState
+
+        return runCatching {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             when (am?.mode) {
                 AudioManager.MODE_RINGTONE -> false
                 AudioManager.MODE_IN_CALL, AudioManager.MODE_IN_COMMUNICATION -> true
-                else -> null
-            }
-        }.getOrNull()
-        if (audioState != null) return audioState
-
-        return runCatching {
-            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-            when (tm?.callState) {
-                TelephonyManager.CALL_STATE_RINGING, TelephonyManager.CALL_STATE_IDLE -> false
-                TelephonyManager.CALL_STATE_OFFHOOK -> true
                 else -> false
             }
         }.getOrDefault(false)
@@ -694,8 +755,12 @@ class RichNotificationParser(
         body: String,
         subText: String,
         title: String = "",
-        isDeviceInActiveCall: Boolean = true
+        isDeviceInActiveCall: Boolean = true,
+        isDeviceRinging: Boolean = false
     ): Boolean {
+        if (isDeviceRinging) {
+            return false
+        }
         if (callType == Notification.CallStyle.CALL_TYPE_INCOMING ||
             callType == Notification.CallStyle.CALL_TYPE_SCREENING
         ) {
@@ -705,15 +770,11 @@ class RichNotificationParser(
             return false
         }
         val combined = normalizeForOtpSearch("$title $body $subText")
-        val hasIncomingKeyword = combined.contains("gelen arama") ||
+        val hasExplicitIncomingKeyword = combined.contains("gelen arama") ||
             combined.contains("gelen cagri") ||
-            combined.contains("incoming") ||
-            combined.contains("ariyor") ||
-            combined.contains("calling") ||
-            combined.contains("caliyor") ||
-            combined.contains("ringing") ||
-            combined.contains("bekliyor")
-        if (hasIncomingKeyword) {
+            combined.contains("incoming call") ||
+            combined == "incoming"
+        if (hasExplicitIncomingKeyword) {
             return false
         }
         if (callType == Notification.CallStyle.CALL_TYPE_ONGOING) {
@@ -728,7 +789,49 @@ class RichNotificationParser(
         return combined.contains("devam eden") ||
             combined.contains("ongoing") ||
             combined.contains("aktif gorusme") ||
-            combined.contains("gorusme suruyor")
+            combined.contains("gorusme suruyor") ||
+            combined.contains("araniyor") ||
+            combined.contains("ariyor") ||
+            combined.contains("caliyor") ||
+            combined.contains("baglaniyor") ||
+            combined.contains("dialing") ||
+            combined.contains("calling") ||
+            combined.contains("connecting")
+    }
+
+    internal fun isOutgoingDialingCall(
+        callType: Int,
+        hasExplicitAnswer: Boolean,
+        showChronometer: Boolean,
+        body: String,
+        subText: String,
+        title: String = "",
+        isDeviceRinging: Boolean = false
+    ): Boolean {
+        if (isDeviceRinging || hasExplicitAnswer || callType == Notification.CallStyle.CALL_TYPE_INCOMING ||
+            callType == Notification.CallStyle.CALL_TYPE_SCREENING
+        ) {
+            return false
+        }
+        val combined = normalizeForOtpSearch("$title $body $subText")
+        if (combined.contains("devam eden") ||
+            combined.contains("ongoing") ||
+            combined.contains("aktif gorusme") ||
+            combined.contains("gorusme suruyor") ||
+            CLOCK_TIME_REGEX.matches(body.trim())
+        ) {
+            return false
+        }
+        val hasDialingKeyword = combined.contains("araniyor") ||
+            combined.contains("ariyor") ||
+            combined.contains("caliyor") ||
+            combined.contains("baglaniyor") ||
+            combined.contains("dialing") ||
+            combined.contains("calling") ||
+            combined.contains("connecting") ||
+            combined.contains("ringing") ||
+            combined.contains("bekliyor")
+        return !showChronometer || hasDialingKeyword
     }
 
     internal fun resolveCallStatusText(
@@ -776,6 +879,12 @@ class RichNotificationParser(
         return l.contains("mesaj") || l.contains("sms") || l.contains("reply") || l.contains("message")
     }
 
+    internal fun isSpeakerAction(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val l = normalizeForOtpSearch(label)
+        return l.contains("hoparlor") || l.contains("speaker") || l.contains("ses cikisi") || l.contains("audio")
+    }
+
     private fun resolveAppLabel(context: Context, packageName: String): String {
         if (packageName.isEmpty()) return "Sistem"
         return runCatching {
@@ -800,7 +909,7 @@ class RichNotificationParser(
             RegexOption.IGNORE_CASE
         )
         private val DURATION_REGEX = Regex(
-            """\b(\d+\s*(?:dk\.?|dakika|sa\.?|saat|min|hr))\b""",
+            """\b(\d+\s*(?:sa\.?|saat|hr|h)(?:\s*\d+\s*(?:dk\.?|dakika|min|m))?|\d+\s*(?:dk\.?|dakika|min|sa\.?|saat|hr))\b""",
             RegexOption.IGNORE_CASE
         )
         private val CLOCK_TIME_REGEX = Regex("""\b([01]?\d|2[0-3]):[0-5]\d\b""")

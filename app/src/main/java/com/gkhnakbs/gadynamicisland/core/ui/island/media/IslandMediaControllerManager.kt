@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.Rating
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
@@ -55,6 +56,7 @@ class IslandMediaControllerManager(
     private val registeredCallbacks = HashMap<MediaController, MediaController.Callback>()
     private val favoritedTrackKeys = HashSet<String>()
     private var primaryController: MediaController? = null
+    private var activePlayingSessionToken: MediaSession.Token? = null
     private var pauseAutoDismissJob: Job? = null
     private var syncJob: Job? = null
 
@@ -109,6 +111,7 @@ class IslandMediaControllerManager(
         }
         clearControllerCallbacks()
         primaryController = null
+        activePlayingSessionToken = null
     }
 
     fun destroy() {
@@ -383,7 +386,9 @@ class IslandMediaControllerManager(
         primaryController = chosen
 
         if (chosen == null) {
+            syncJob?.cancel()
             pauseAutoDismissJob?.cancel()
+            activePlayingSessionToken = null
             orchestrator.updateMedia(null)
             return
         }
@@ -393,13 +398,27 @@ class IslandMediaControllerManager(
         val stateCode = playbackState?.state ?: PlaybackState.STATE_NONE
 
         if (stateCode == PlaybackState.STATE_NONE || stateCode == PlaybackState.STATE_ERROR) {
+            syncJob?.cancel()
             pauseAutoDismissJob?.cancel()
+            activePlayingSessionToken = null
             orchestrator.updateMedia(null)
             return
         }
 
+        if (stateCode == PlaybackState.STATE_PLAYING) {
+            activePlayingSessionToken = chosen.sessionToken
+        }
+
         val isPlaying = stateCode == PlaybackState.STATE_PLAYING ||
-            stateCode == PlaybackState.STATE_BUFFERING
+            (stateCode == PlaybackState.STATE_BUFFERING && chosen.sessionToken == activePlayingSessionToken)
+
+        if (!isPlaying && (orchestrator.currentMedia == null || chosen.sessionToken != activePlayingSessionToken)) {
+            syncJob?.cancel()
+            pauseAutoDismissJob?.cancel()
+            activePlayingSessionToken = null
+            orchestrator.updateMedia(null)
+            return
+        }
 
         scheduleOrCancelPauseTimeout(isPlaying)
 
@@ -556,18 +575,23 @@ class IslandMediaControllerManager(
 
     internal fun selectPrimaryController(controllers: List<MediaController>): MediaController? {
         if (controllers.isEmpty()) return null
-        // 1. Öncelik: Şu anda aktif olarak PLAYING veya BUFFERING durumunda olan oturum
+        // 1. Öncelik: Şu anda aktif olarak PLAYING durumunda olan oturum
         controllers.firstOrNull { ctrl ->
-            val st = ctrl.playbackState?.state
-            st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
+            ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
         }?.let { return it }
 
-        // 2. Öncelik: PAUSED durumunda olup geçerli metadata içeren en son oturum
-        controllers.firstOrNull { ctrl ->
-            ctrl.playbackState?.state == PlaybackState.STATE_PAUSED && ctrl.metadata != null
-        }?.let { return it }
+        // 2. Öncelik: Daha önce PLAYING olmuş ve şu an adada gösterilmekte olan oturum (BUFFERING / PAUSED)
+        val activeToken = activePlayingSessionToken
+        if (orchestrator.currentMedia != null && activeToken != null) {
+            controllers.firstOrNull { ctrl ->
+                ctrl.sessionToken == activeToken &&
+                    ctrl.metadata != null &&
+                    (ctrl.playbackState?.state == PlaybackState.STATE_BUFFERING ||
+                        ctrl.playbackState?.state == PlaybackState.STATE_PAUSED)
+            }?.let { return it }
+        }
 
-        return controllers.firstOrNull { it.metadata != null }
+        return null
     }
 
     /**
@@ -578,6 +602,7 @@ class IslandMediaControllerManager(
         if (!isPlaying) {
             pauseAutoDismissJob = scope.launch {
                 delay(PAUSE_AUTO_DISMISS_TIMEOUT_MS)
+                activePlayingSessionToken = null
                 orchestrator.updateMedia(null)
             }
         }

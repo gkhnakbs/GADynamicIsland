@@ -967,6 +967,8 @@ private fun MorphingPrimitivesSection(
                         maneuverDistance = "250 m",
                         instruction = "Atatürk Blv. yönüne sağa dönün",
                         etaText = "14 dk",
+                        remainingDistance = "8,4 km",
+                        arrivalTime = "19:45 ETA",
                         accentColor = ObsidianColors.PrimaryContainer
                     )
                 )
@@ -1565,6 +1567,8 @@ private fun TurnByTurnNavigationSpecCard(
             maneuverDistance = "250 m",
             instruction = "Atatürk Blv. yönüne sağa dönün",
             etaText = "14 dk",
+            remainingDistance = "8,4 km",
+            arrivalTime = "19:45 ETA",
             accentColor = ObsidianColors.PrimaryContainer
         )
         orchestrator.updateNavigation(navPayload)

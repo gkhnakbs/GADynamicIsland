@@ -191,9 +191,7 @@ fun DynamicIslandHost(
         is IslandUiState.Expanded -> {
             retainedSplitState = null
             retainedExpandedPayload = s.payload
-            if (retainedCompactPayload == null) {
-                retainedCompactPayload = s.payload
-            }
+            retainedCompactPayload = s.payload
         }
         IslandUiState.Hidden -> Unit
     }
@@ -395,7 +393,7 @@ fun DynamicIslandHost(
         contentAlignment = Alignment.TopCenter,
         modifier = modifier.fillMaxSize()
     ) {
-        if (activeSplitToRender != null && effectiveActiveState !is IslandUiState.Expanded) {
+        if (activeSplitToRender != null && effectiveActiveState !is IslandUiState.Expanded && retainedExpandedPayload == null) {
             val isSplitCurrentlyActive = uiState is IslandUiState.Split && !isHiddenTarget
             Box(
                 modifier = Modifier
