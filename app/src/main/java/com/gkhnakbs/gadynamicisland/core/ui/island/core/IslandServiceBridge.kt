@@ -7,16 +7,23 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
 import android.view.View
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.TorchStrengthController
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.TorchTelemetryState
 import com.gkhnakbs.gadynamicisland.core.ui.island.media.MediaTimelineAnchor
+import com.gkhnakbs.gadynamicisland.core.ui.island.notification.CallArbiterDecision
+import com.gkhnakbs.gadynamicisland.core.ui.island.notification.CallContactLookupResolver
+import com.gkhnakbs.gadynamicisland.core.ui.island.notification.DirectCallSessionArbiter
 import com.gkhnakbs.gadynamicisland.core.ui.island.notification.IslandNotificationListenerService
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
@@ -54,6 +61,14 @@ interface TorchControlActions {
 interface ShelfControlActions {
     fun startGlobalDragOut(sourceView: View, item: ShelfItem): Boolean
     fun clearShelf()
+}
+
+interface CallNotificationActions {
+    fun triggerActiveCallSpeakerAction(callId: String?): Boolean
+}
+
+interface TelephonyControlActions {
+    fun onPhoneStatePermissionGranted()
 }
 
 /**
@@ -114,6 +129,15 @@ object IslandServiceBridge {
     @Volatile
     private var shelfActionsRef: WeakReference<ShelfControlActions>? = null
 
+    @Volatile
+    private var callNotificationActionsRef: WeakReference<CallNotificationActions>? = null
+
+    @Volatile
+    private var telephonyActionsRef: WeakReference<TelephonyControlActions>? = null
+
+    internal val callSessionArbiter = DirectCallSessionArbiter()
+    private val callContactResolver = CallContactLookupResolver()
+
     internal fun setServiceConnected(connected: Boolean) {
         _isServiceConnected.value = connected
     }
@@ -144,6 +168,18 @@ object IslandServiceBridge {
 
     internal fun bindShelfControlActions(actions: ShelfControlActions?) {
         shelfActionsRef = actions?.let { WeakReference(it) }
+    }
+
+    internal fun bindCallNotificationActions(actions: CallNotificationActions?) {
+        callNotificationActionsRef = actions?.let { WeakReference(it) }
+    }
+
+    internal fun bindTelephonyControlActions(actions: TelephonyControlActions?) {
+        telephonyActionsRef = actions?.let { WeakReference(it) }
+    }
+
+    fun notifyPhoneStatePermissionGranted() {
+        telephonyActionsRef?.get()?.onPhoneStatePermissionGranted()
     }
 
     // =========================================================================
@@ -339,13 +375,41 @@ object IslandServiceBridge {
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var speakerRoutingJob: Job? = null
     @Volatile
-    private var pendingSpeakerphoneOnAnswer: Boolean = false
+    internal var pendingSpeakerphoneOnAnswer: Boolean = false
+        private set
+
+    @Volatile
+    private var lastAnswerRealtimeMs: Long = 0L
+
+    @Volatile
+    private var lastDialerSpeakerClickMs: Long = 0L
+
+    internal fun isCallAnswerTransitionActive(nowRealtimeMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        val last = lastAnswerRealtimeMs
+        return last > 0L && (nowRealtimeMs - last) in 0L..4500L
+    }
+
+    internal fun shouldSendAcceptIntentOnAnswer(
+        isSystemCellularRinging: Boolean,
+        telecomAcceptSucceeded: Boolean
+    ): Boolean {
+        // Hücresel/Telecom araması TelecomManager.acceptRingingCall() ile arka planda yanıtlandıysa
+        // acceptIntent (InCallActivity startActivity) tetiklenmez; böylece tam ekran arama ekranı
+        // açılıp Ongoing bildirimindeki Hoparlör aksiyonunu bastırmaz.
+        return !isSystemCellularRinging || !telecomAcceptSucceeded
+    }
 
     /**
      * Gelen aramayı normal (ahize) veya hoparlör açık (Speakerphone) modda yanıtlar.
-     * Android 14/15/16 (API 34-36) Background Activity Launch (BAL) kısıtlamalarını aşmak için
-     * ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED kullanır ve ek olarak
-     * TelecomManager.acceptRingingCall() ile sistem düzeyinde yanıtlamayı garanti eder.
+     *
+     * Kök Neden Çözümü (Android 13/14/15/16 Telecom & One UI):
+     * 1. Hücresel aramalarda önce TelecomManager.acceptRingingCall() kullanılarak arama arka planda
+     *    yanıtlanır; tam ekran InCallActivity açılmadığı için Dialer anında "Hoparlör" aksiyonlu
+     *    Ongoing bildirimini yayınlar.
+     * 2. Android 14+ AudioDeviceBroker'da MODE_IN_CALL sahibi uid 1000 (Telecom) olduğu için
+     *    yalnızca AudioManager çağrısı yetmez; Ongoing bildirimindeki gerçek Hoparlör PendingIntent'i
+     *    veya Samsung RemoteViews mini-controller Hoparlör butonu tetiklenir ve gerçek iletişim
+     *    cihazı (TYPE_BUILTIN_SPEAKER) doğrulanana dek çift-tıklama korumalı izlenir.
      */
     @SuppressLint("MissingPermission")
     fun dispatchAnswerCall(
@@ -354,53 +418,101 @@ object IslandServiceBridge {
         enableSpeakerphone: Boolean
     ) {
         val appContext = context.applicationContext ?: context
+        val nowRealtime = SystemClock.elapsedRealtime()
+        lastAnswerRealtimeMs = nowRealtime
+        lastDialerSpeakerClickMs = 0L
         pendingSpeakerphoneOnAnswer = enableSpeakerphone
 
-        // 1. Bildirim PendingIntent'ini BAL izniyle tetikle + TelecomManager üzerinden yanıtla
-        sendPendingIntentAllowingBackgroundLaunch(appContext, call.acceptIntent)
-        runCatching {
-            val telecom = appContext.getSystemService(TelecomManager::class.java)
-            @Suppress("DEPRECATION")
-            telecom?.acceptRingingCall()
+        val isSystemRinging = isDeviceCurrentlyRinging(appContext)
+        var telecomAccepted = false
+        if (isSystemRinging) {
+            telecomAccepted = runCatching {
+                val telecom = appContext.getSystemService(TelecomManager::class.java)
+                if (telecom != null) {
+                    @Suppress("DEPRECATION")
+                    telecom.acceptRingingCall()
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
+        if (shouldSendAcceptIntentOnAnswer(isSystemRinging, telecomAccepted)) {
+            sendPendingIntentAllowingBackgroundLaunch(appContext, call.acceptIntent)
         }
 
-        // 2. Hoparlör yönlendirmesi istendiyse hem anında hem de ses oturumu MODE_IN_CALL'a geçtikten sonra uygula
+        // Dinamik Ada durumunu yanıtlanmış (isOngoing = true) hale getir ve küçültülmüş (Compact) görüşme kapsülüne geç
+        val nowEpoch = System.currentTimeMillis()
+        val decision = callSessionArbiter.onLocalAnswerDispatched(
+            enableSpeakerphone = enableSpeakerphone,
+            nowEpochMillis = nowEpoch
+        )
+        if (decision is CallArbiterDecision.PublishCall) {
+            applyCallArbiterDecision(decision)
+        } else {
+            val activeCall = orchestrator.currentCall ?: call
+            orchestrator.updateCall(
+                activeCall.copy(
+                    isOngoing = true,
+                    isSpeakerphoneOn = enableSpeakerphone,
+                    callStartEpochMillis = activeCall.callStartEpochMillis.takeIf { it > 0L } ?: nowEpoch,
+                    statusText = if (enableSpeakerphone) "Hoparlör Açık" else "Görüşme Aktif",
+                    autoExpandOnArrival = false
+                )
+            )
+            orchestrator.collapseToCompact()
+        }
+
         speakerRoutingJob?.cancel()
-        applySpeakerphoneRoute(appContext, enableSpeakerphone)
-        if (enableSpeakerphone) {
-            speakerRoutingJob = bridgeScope.launch(Dispatchers.Main) {
-                val audioManager = appContext.getSystemService(AudioManager::class.java)
-                repeat(20) {
-                    delay(200L)
-                    val mode = audioManager?.mode
-                    val isInCallAudio = mode == AudioManager.MODE_IN_CALL ||
-                        mode == AudioManager.MODE_IN_COMMUNICATION
-                    applySpeakerphoneRoute(appContext, true)
-                    if (pendingSpeakerphoneOnAnswer && isInCallAudio) {
-                        val speakerPi = orchestrator.currentCall?.speakerIntent ?: call.speakerIntent
-                        if (speakerPi != null) {
+        if (!enableSpeakerphone) {
+            applySpeakerphoneRoute(appContext, false)
+            return
+        }
+
+        applySpeakerphoneRoute(appContext, true)
+        speakerRoutingJob = bridgeScope.launch(Dispatchers.Main) {
+            val audioManager = appContext.getSystemService(AudioManager::class.java)
+            var dialerSpeakerClicks = 0
+            var verifiedPostActiveHold = false
+
+            repeat(26) {
+                delay(160L)
+                if (!pendingSpeakerphoneOnAnswer) return@launch
+
+                val inActiveCall = isDeviceInActiveCallSession(appContext, audioManager)
+                val speakerAlreadyOn = isSystemSpeakerphoneActive(audioManager)
+
+                if (inActiveCall && speakerAlreadyOn) {
+                    if (!verifiedPostActiveHold) {
+                        // Samsung Telecom'un ANSWERED -> ACTIVE geçişinde (+275ms) ahizeye geri
+                        // döndürme ihtimaline karşı bir kez daha doğrula:
+                        verifiedPostActiveHold = true
+                        delay(420L)
+                        if (isSystemSpeakerphoneActive(audioManager)) {
                             pendingSpeakerphoneOnAnswer = false
-                            sendPendingIntentAllowingBackgroundLaunch(appContext, speakerPi)
+                            return@launch
+                        }
+                    } else {
+                        pendingSpeakerphoneOnAnswer = false
+                        return@launch
+                    }
+                }
+
+                if (inActiveCall && !speakerAlreadyOn) {
+                    applySpeakerphoneRoute(appContext, true)
+                    val now = SystemClock.elapsedRealtime()
+                    if (dialerSpeakerClicks < 3 && (now - lastDialerSpeakerClickMs) >= 650L) {
+                        val targetCall = orchestrator.currentCall ?: call
+                        val clicked = triggerDialerSpeakerControl(appContext, targetCall)
+                        if (clicked) {
+                            lastDialerSpeakerClickMs = now
+                            dialerSpeakerClicks++
                         }
                     }
                 }
-                pendingSpeakerphoneOnAnswer = false
             }
+            pendingSpeakerphoneOnAnswer = false
         }
-
-        // 3. Dinamik Ada durumunu yanıtlanmış (isOngoing = true) hale getir ve küçültülmüş (Compact) görüşme kapsülüne geç
-        val nowEpoch = System.currentTimeMillis()
-        val activeCall = orchestrator.currentCall ?: call
-        orchestrator.updateCall(
-            activeCall.copy(
-                isOngoing = true,
-                isSpeakerphoneOn = enableSpeakerphone,
-                callStartEpochMillis = activeCall.callStartEpochMillis.takeIf { it > 0L } ?: nowEpoch,
-                statusText = if (enableSpeakerphone) "Hoparlör Açık" else "Görüşme Aktif",
-                autoExpandOnArrival = false
-            )
-        )
-        orchestrator.collapseToCompact()
     }
 
     internal fun onOngoingCallNotificationUpdated(
@@ -409,11 +521,20 @@ object IslandServiceBridge {
     ) {
         if (!pendingSpeakerphoneOnAnswer) return
         val appContext = context.applicationContext ?: context
-        if (call.speakerIntent != null) {
-            pendingSpeakerphoneOnAnswer = false
-            sendPendingIntentAllowingBackgroundLaunch(appContext, call.speakerIntent)
+        bridgeScope.launch(Dispatchers.Main) {
+            if (!pendingSpeakerphoneOnAnswer) return@launch
+            val audioManager = appContext.getSystemService(AudioManager::class.java)
+            if (isSystemSpeakerphoneActive(audioManager)) {
+                return@launch
+            }
+            val now = SystemClock.elapsedRealtime()
+            if ((now - lastDialerSpeakerClickMs) >= 650L) {
+                if (triggerDialerSpeakerControl(appContext, call)) {
+                    lastDialerSpeakerClickMs = now
+                }
+            }
+            applySpeakerphoneRoute(appContext, true)
         }
-        applySpeakerphoneRoute(appContext, true)
     }
 
     /**
@@ -427,18 +548,79 @@ object IslandServiceBridge {
         val nextSpeakerState = !call.isSpeakerphoneOn
         pendingSpeakerphoneOnAnswer = false
         speakerRoutingJob?.cancel()
-        if (call.speakerIntent != null) {
-            sendPendingIntentAllowingBackgroundLaunch(appContext, call.speakerIntent)
-        }
-        applySpeakerphoneRoute(appContext, nextSpeakerState)
 
         val activeCall = orchestrator.currentCall ?: call
-        orchestrator.updateCall(
-            activeCall.copy(
-                isSpeakerphoneOn = nextSpeakerState,
-                statusText = if (nextSpeakerState) "Hoparlör Açık" else "Görüşme Aktif"
+        triggerDialerSpeakerControl(appContext, activeCall)
+        applySpeakerphoneRoute(appContext, nextSpeakerState)
+
+        val decision = callSessionArbiter.onSpeakerphoneStateChanged(nextSpeakerState)
+        if (decision is CallArbiterDecision.PublishCall) {
+            applyCallArbiterDecision(decision)
+        } else {
+            orchestrator.updateCall(
+                activeCall.copy(
+                    isSpeakerphoneOn = nextSpeakerState,
+                    statusText = if (nextSpeakerState) "Hoparlör Açık" else "Görüşme Aktif"
+                )
             )
-        )
+        }
+    }
+
+    private fun triggerDialerSpeakerControl(
+        context: Context,
+        call: IslandPayload.IncomingCall
+    ): Boolean {
+        val liveTriggered = callNotificationActionsRef?.get()
+            ?.triggerActiveCallSpeakerAction(call.id) == true
+        if (liveTriggered) return true
+
+        val speakerPi = orchestrator.currentCall?.speakerIntent ?: call.speakerIntent
+        if (speakerPi != null) {
+            return sendPendingIntentAllowingBackgroundLaunch(context, speakerPi)
+        }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isDeviceCurrentlyRinging(context: Context): Boolean {
+        val telephonyRinging = runCatching {
+            val tm = context.getSystemService(TelephonyManager::class.java)
+            tm?.callState == TelephonyManager.CALL_STATE_RINGING
+        }.getOrDefault(false)
+        if (telephonyRinging) return true
+
+        return runCatching {
+            val am = context.getSystemService(AudioManager::class.java)
+            am?.mode == AudioManager.MODE_RINGTONE
+        }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isDeviceInActiveCallSession(
+        context: Context,
+        audioManager: AudioManager?
+    ): Boolean {
+        val offHook = runCatching {
+            val tm = context.getSystemService(TelephonyManager::class.java)
+            tm?.callState == TelephonyManager.CALL_STATE_OFFHOOK
+        }.getOrDefault(false)
+        if (offHook) return true
+
+        val mode = audioManager?.mode
+        return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isSystemSpeakerphoneActive(audioManager: AudioManager?): Boolean {
+        if (audioManager == null) return false
+        val commSpeaker = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        return commSpeaker || runCatching { audioManager.isSpeakerphoneOn }.getOrDefault(false)
     }
 
     /**
@@ -452,6 +634,8 @@ object IslandServiceBridge {
         val appContext = context.applicationContext ?: context
         pendingSpeakerphoneOnAnswer = false
         speakerRoutingJob?.cancel()
+        val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        callSessionArbiter.onLocalEndCallDispatched(nowRealtime)
         sendPendingIntentAllowingBackgroundLaunch(appContext, call.declineIntent)
         runCatching {
             val telecom = appContext.getSystemService(TelecomManager::class.java)
@@ -459,6 +643,130 @@ object IslandServiceBridge {
             telecom?.endCall()
         }
         orchestrator.updateCall(null)
+    }
+
+    /**
+     * Doğrudan Telephony katmanından (`PhoneStateReceiver` / `TelephonyCallback`) gelen
+     * gelen ve giden hücresel çağrı durumlarını işler, numara varsa rehberden kişi çözer.
+     */
+    fun onDirectTelephonyCallState(
+        context: Context,
+        callState: Int,
+        rawPhoneNumber: String?,
+        isInitialCallback: Boolean = false
+    ) {
+        val appContext = context.applicationContext ?: context
+        val defaultDialerPkg = resolveDefaultDialerPackage(appContext)
+        val dialerLabel = resolveDefaultDialerLabel(appContext, defaultDialerPkg)
+        val nowEpoch = System.currentTimeMillis()
+        val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+
+        val decision = callSessionArbiter.onTelephonyStateChanged(
+            callState = callState,
+            rawPhoneNumber = rawPhoneNumber,
+            defaultDialerAppLabel = dialerLabel,
+            nowEpochMillis = nowEpoch,
+            nowRealtimeMs = nowRealtime,
+            isInitialRegistration = isInitialCallback
+        )
+        applyCallArbiterDecision(decision)
+
+        val cleanNumber = rawPhoneNumber?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanNumber != null &&
+            (callState == TelephonyManager.CALL_STATE_RINGING || callState == TelephonyManager.CALL_STATE_OFFHOOK)
+        ) {
+            bridgeScope.launch(Dispatchers.IO) {
+                val contactInfo = callContactResolver.resolveContact(appContext, cleanNumber) ?: return@launch
+                val resolvedDecision = callSessionArbiter.onContactResolved(cleanNumber, contactInfo)
+                applyCallArbiterDecision(resolvedDecision)
+            }
+        }
+    }
+
+    fun onCallNotificationPosted(
+        context: Context,
+        notificationKey: String,
+        packageName: String,
+        parsedCall: IslandPayload.IncomingCall
+    ) {
+        val appContext = context.applicationContext ?: context
+        val defaultDialerPkg = resolveDefaultDialerPackage(appContext)
+        val nowEpoch = System.currentTimeMillis()
+        val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+
+        val decision = callSessionArbiter.onNotificationPosted(
+            notificationKey = notificationKey,
+            packageName = packageName,
+            parsed = parsedCall,
+            defaultDialerPackage = defaultDialerPkg,
+            nowEpochMillis = nowEpoch,
+            nowRealtimeMs = nowRealtime,
+            pendingSpeakerphoneOnAnswer = pendingSpeakerphoneOnAnswer
+        )
+        applyCallArbiterDecision(decision)
+        if (decision is CallArbiterDecision.PublishCall && decision.payload.isOngoing) {
+            onOngoingCallNotificationUpdated(appContext, decision.payload)
+        }
+    }
+
+    fun onCallNotificationRemoved(
+        notificationKey: String,
+        isSystemOffHook: Boolean
+    ): Boolean {
+        val decision = callSessionArbiter.onNotificationRemoved(
+            notificationKey = notificationKey,
+            isSystemOffHook = isSystemOffHook
+        )
+        applyCallArbiterDecision(decision)
+        return decision != CallArbiterDecision.NoChange
+    }
+
+    fun onHardwareCommunicationSpeakerChanged(isSpeakerActive: Boolean) {
+        val current = orchestrator.currentCall
+        if (current != null && (current.id.startsWith("spec_") || current.id.startsWith("state0"))) {
+            return
+        }
+        if (pendingSpeakerphoneOnAnswer && !isSpeakerActive) {
+            return
+        }
+        val decision = callSessionArbiter.onSpeakerphoneStateChanged(isSpeakerActive)
+        applyCallArbiterDecision(decision)
+    }
+
+    internal fun resetCallArbiterForTest() {
+        callSessionArbiter.reset()
+    }
+
+    private fun applyCallArbiterDecision(decision: CallArbiterDecision) {
+        when (decision) {
+            CallArbiterDecision.NoChange -> Unit
+            CallArbiterDecision.ClearCall -> {
+                pendingSpeakerphoneOnAnswer = false
+                speakerRoutingJob?.cancel()
+                orchestrator.updateCall(null)
+            }
+            is CallArbiterDecision.PublishCall -> {
+                orchestrator.updateCall(decision.payload)
+                if (decision.shouldCollapseToCompact) {
+                    orchestrator.collapseToCompact()
+                }
+            }
+        }
+    }
+
+    private fun resolveDefaultDialerPackage(context: Context): String? {
+        return runCatching {
+            context.getSystemService(TelecomManager::class.java)?.defaultDialerPackage
+        }.getOrNull()
+    }
+
+    private fun resolveDefaultDialerLabel(context: Context, dialerPkg: String?): String {
+        if (dialerPkg.isNullOrBlank()) return "Telefon"
+        return runCatching {
+            val pm = context.packageManager
+            val info = pm.getApplicationInfo(dialerPkg, 0)
+            pm.getApplicationLabel(info).toString().takeIf { it.isNotBlank() } ?: "Telefon"
+        }.getOrDefault("Telefon")
     }
 
     fun dispatchOpenNavigationApp(context: Context, navigation: IslandPayload.Navigation) {
@@ -489,6 +797,13 @@ object IslandServiceBridge {
         val targetIntent = call.contentIntent ?: call.acceptIntent
         if (targetIntent != null) {
             sendPendingIntentAllowingBackgroundLaunch(appContext, targetIntent)
+        } else {
+            val launchIntent = runCatching {
+                val dialerPkg = resolveDefaultDialerPackage(appContext)
+                dialerPkg?.let { appContext.packageManager.getLaunchIntentForPackage(it) }
+            }.getOrNull() ?: Intent(Intent.ACTION_DIAL)
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { appContext.startActivity(launchIntent) }
         }
         orchestrator.collapseToCompact()
     }
@@ -512,6 +827,11 @@ object IslandServiceBridge {
             audioManager.isSpeakerphoneOn = enabled
         }
     }
+
+    internal fun sendCallPendingIntent(
+        context: Context,
+        pendingIntent: PendingIntent?
+    ): Boolean = sendPendingIntentAllowingBackgroundLaunch(context, pendingIntent)
 
     private fun sendPendingIntentAllowingBackgroundLaunch(
         context: Context,
@@ -541,6 +861,62 @@ object IslandServiceBridge {
             pendingIntent.send()
             true
         }.getOrDefault(false)
+    }
+
+    /**
+     * Doğrudan SMS_RECEIVED yayını ile Bildirim Dinleyicisi (NotificationListenerService) arasında
+     * aynı OTP kodunun birkaç saniye içinde iki kez tetiklenmesini engelleyen tekilleştirme penceresi.
+     */
+    internal const val OTP_DEDUP_WINDOW_MS = 4500L
+
+    @Volatile
+    private var lastDispatchedOtpCode: String? = null
+
+    @Volatile
+    private var lastDispatchedOtpRealtimeMs: Long = -10_000L
+
+    internal fun shouldAcceptOtp(
+        otpCode: String,
+        nowRealtimeMs: Long
+    ): Boolean {
+        val clean = otpCode.trim()
+        if (clean.isEmpty()) return false
+        val prevCode = lastDispatchedOtpCode
+        val elapsed = nowRealtimeMs - lastDispatchedOtpRealtimeMs
+        if (prevCode == clean && elapsed in 0L until OTP_DEDUP_WINDOW_MS) {
+            return false
+        }
+        lastDispatchedOtpCode = clean
+        lastDispatchedOtpRealtimeMs = nowRealtimeMs
+        return true
+    }
+
+    internal fun resetOtpDeduplicationForTest() {
+        lastDispatchedOtpCode = null
+        lastDispatchedOtpRealtimeMs = -10_000L
+    }
+
+    fun postOtpAlertFromDirectSms(
+        otpCode: String,
+        senderTitle: String
+    ) {
+        val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (!shouldAcceptOtp(otpCode, now)) return
+        orchestrator.postTransientAlert(
+            com.gkhnakbs.gadynamicisland.core.ui.island.notification.SmsOtpReceiver.buildDirectSmsOtpPayload(
+                otpCode = otpCode,
+                senderTitle = senderTitle
+            )
+        )
+    }
+
+    fun postOtpAlertFromNotification(alert: IslandPayload.TransientSystemAlert) {
+        val code = alert.copyableText?.trim()
+        if (!code.isNullOrEmpty()) {
+            val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+            if (!shouldAcceptOtp(code, now)) return
+        }
+        orchestrator.postTransientAlert(alert)
     }
 
     /**
@@ -576,16 +952,94 @@ object IslandServiceBridge {
         offsetYFlow.value = 0
     }
 
+    enum class ServiceConnectionState {
+        PERMISSION_REQUIRED,
+        CONNECTING,
+        CONNECTED
+    }
+
+    fun resolveServiceConnectionState(
+        hasPermissionInSettings: Boolean,
+        isLiveConnected: Boolean
+    ): ServiceConnectionState = when {
+        isLiveConnected -> ServiceConnectionState.CONNECTED
+        hasPermissionInSettings -> ServiceConnectionState.CONNECTING
+        else -> ServiceConnectionState.PERMISSION_REQUIRED
+    }
+
+    internal const val REBIND_COOLDOWN_MS = 1500L
+
+    @Volatile
+    private var lastNotificationRebindRealtimeMs: Long = -10_000L
+
+    internal fun shouldRequestNotificationListenerRebind(
+        hasPermissionInSettings: Boolean,
+        isLiveConnected: Boolean,
+        force: Boolean,
+        nowRealtimeMs: Long
+    ): Boolean {
+        if (!hasPermissionInSettings || isLiveConnected) return false
+        if (!force) {
+            val elapsed = nowRealtimeMs - lastNotificationRebindRealtimeMs
+            if (elapsed in 0L until REBIND_COOLDOWN_MS) {
+                return false
+            }
+        }
+        lastNotificationRebindRealtimeMs = nowRealtimeMs
+        return true
+    }
+
+    internal fun resetRebindStateForTest() {
+        lastNotificationRebindRealtimeMs = -10_000L
+    }
+
+    fun ensureNotificationListenerReboundIfPermitted(
+        context: Context,
+        force: Boolean = false
+    ): Boolean {
+        val appContext = context.applicationContext ?: context
+        val hasPerm = hasNotificationListenerPermissionInSettings(appContext)
+        val isConnected = _isNotificationListenerConnected.value
+        val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (!shouldRequestNotificationListenerRebind(
+                hasPermissionInSettings = hasPerm,
+                isLiveConnected = isConnected,
+                force = force,
+                nowRealtimeMs = nowRealtime
+            )
+        ) {
+            return false
+        }
+
+        val component = ComponentName(appContext, IslandNotificationListenerService::class.java)
+        runCatching {
+            val pm = appContext.packageManager
+            if (pm.getComponentEnabledSetting(component) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                pm.setComponentEnabledSetting(
+                    component,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            }
+        }
+        return runCatching {
+            NotificationListenerService.requestRebind(component)
+            true
+        }.getOrDefault(false)
+    }
+
     /**
-     * Sistem ayarlarından IslandAccessibilityService'in etkin olup olmadığını kontrol eder.
+     * Sistem ayarlarından IslandAccessibilityService izninin verilip verilmediğini kontrol eder
+     * (servisin canlı olarak bağlanıp bağlanmadığından bağımsızdır).
      */
-    fun isAccessibilityServiceEnabled(context: Context): Boolean {
-        if (_isServiceConnected.value) return true
+    fun hasAccessibilityPermissionInSettings(context: Context): Boolean {
         val expectedComponent = ComponentName(context, IslandAccessibilityService::class.java)
-        val enabledServices = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
+        val enabledServices = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull() ?: return false
 
         return enabledServices
             .split(':')
@@ -593,18 +1047,34 @@ object IslandServiceBridge {
     }
 
     /**
-     * Sistem ayarlarından IslandNotificationListenerService'in etkin olup olmadığını kontrol eder.
+     * Sistem ayarlarından IslandNotificationListenerService izninin verilip verilmediğini kontrol eder
+     * (servisin canlı olarak bağlanıp bağlanmadığından bağımsızdır).
      */
-    fun isNotificationListenerEnabled(context: Context): Boolean {
-        if (_isNotificationListenerConnected.value) return true
+    fun hasNotificationListenerPermissionInSettings(context: Context): Boolean {
         val expectedComponent = ComponentName(context, IslandNotificationListenerService::class.java)
-        val enabledListeners = Settings.Secure.getString(
-            context.contentResolver,
-            "enabled_notification_listeners"
-        ) ?: return false
+        val enabledListeners = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            )
+        }.getOrNull() ?: return false
 
         return enabledListeners
             .split(':')
             .any { ComponentName.unflattenFromString(it) == expectedComponent }
+    }
+
+    /**
+     * Sistem ayarlarından IslandAccessibilityService'in etkin olup olmadığını kontrol eder.
+     */
+    fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        return _isServiceConnected.value || hasAccessibilityPermissionInSettings(context)
+    }
+
+    /**
+     * Sistem ayarlarından IslandNotificationListenerService'in etkin olup olmadığını kontrol eder.
+     */
+    fun isNotificationListenerEnabled(context: Context): Boolean {
+        return _isNotificationListenerConnected.value || hasNotificationListenerPermissionInSettings(context)
     }
 }

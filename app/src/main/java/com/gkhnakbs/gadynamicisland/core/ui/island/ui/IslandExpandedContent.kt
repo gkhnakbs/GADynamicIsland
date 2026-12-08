@@ -729,14 +729,22 @@ internal fun ExpandedNavigationCard(
                 }
             }
 
-            // Sağ Alt: Rotayı Bitir (Close) Kırmızı Dairesel Buton
+            // Sağ Alt: Rotayı Bitir / Gizle (Close) Kırmızı Dairesel Buton
             Box(
                 modifier = Modifier
                     .size(28.dp)
                     .clip(CircleShape)
                     .background(ObsidianColors.ErrorContainer)
-                    .pointerInput(Unit) {
-                        detectTapGestures(onTap = { orchestrator.updateNavigation(null) })
+                    .pointerInput(navigation.id) {
+                        detectTapGestures(
+                            onTap = {
+                                if (navigation.id.startsWith("spec_") || navigation.id.startsWith("state0")) {
+                                    orchestrator.updateNavigation(null)
+                                } else {
+                                    orchestrator.dismissPayload(navigation.id)
+                                }
+                            }
+                        )
                     },
                 contentAlignment = Alignment.Center
             ) {
@@ -795,6 +803,8 @@ internal fun ExpandedIncomingCallCard(
             Text(
                 text = when {
                     call.isOngoing && call.isSpeakerphoneOn -> "${call.appName} • Hoparlör Açık"
+                    call.isOngoing && call.isOutgoing && call.callStartEpochMillis <= 0L ->
+                        "${call.appName} • Giden Arama"
                     call.isOngoing -> "${call.appName} • Aktif Görüşme"
                     else -> "${call.appName} • Gelen Arama"
                 },

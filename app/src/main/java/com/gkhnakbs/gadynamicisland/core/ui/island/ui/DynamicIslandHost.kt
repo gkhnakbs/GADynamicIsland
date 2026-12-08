@@ -543,6 +543,8 @@ fun DynamicIslandHost(
                     } else {
                         compactWidthDp
                     }
+                    val compactVerticalPadding = ((compactHeightDp.dp - 24.dp) * 0.5f)
+                        .coerceIn(2.dp, ObsidianMetrics.CompactPaddingVertical)
                     Box(
                         modifier = Modifier
                             .size(
@@ -558,7 +560,7 @@ fun DynamicIslandHost(
                             }
                             .padding(
                                 horizontal = ObsidianMetrics.CompactPaddingHorizontal,
-                                vertical = ObsidianMetrics.CompactPaddingVertical
+                                vertical = compactVerticalPadding
                             )
                     ) {
                         IslandCompactContent(

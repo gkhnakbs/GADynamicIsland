@@ -45,6 +45,7 @@ class RichNotificationParser(
         val infoText = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString()?.trim().orEmpty()
         val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim().orEmpty()
         val messagingText = extractLatestMessagingText(extras)
+        val previousMessagingText = extractPreviousMessagingText(extras)
         val messagingSender = extractLatestMessagingSender(extras)
         val tickerText = notification.tickerText?.toString()?.trim().orEmpty()
 
@@ -82,8 +83,37 @@ class RichNotificationParser(
         }
         val largeIcon = notification.getLargeIcon() ?: callPerson?.icon ?: notification.smallIcon
 
+        // 0. Ekran / Ses Kaydedici bildirimlerini (ör. Samsung smartcapture category=navigation)
+        // kesin olarak dışla ki hiçbir zaman sahte Rota veya Sayaç kartı üretmesin:
+        if (isScreenOrMediaRecordingNotification(
+                pkg = pkg,
+                channelId = notification.channelId,
+                groupKey = notification.group,
+                title = title,
+                body = effectiveBody
+            )
+        ) {
+            return null
+        }
+
         // 1. Kritik Gelen / Aktif Arama (CATEGORY_CALL veya CallStyle)
         if (isIncomingCallNotification(notification, extras)) {
+            val callType = extras.getInt(Notification.EXTRA_CALL_TYPE, -1)
+            val isDeviceRinging = isSystemCallRinging(context)
+            val isDeviceInActiveCall = isSystemCallOffHook(context)
+            if (isMissedCallHistoryNotification(
+                    notificationFlags = notification.flags,
+                    callType = callType,
+                    title = title,
+                    body = effectiveBody,
+                    subText = subText,
+                    isDeviceRinging = isDeviceRinging,
+                    isDeviceInActiveCall = isDeviceInActiveCall
+                )
+            ) {
+                return null
+            }
+
             val avatar = iconCache.getOrLoad(context, pkg, largeIcon)
             val actions = notification.actions.orEmpty()
 
@@ -94,7 +124,6 @@ class RichNotificationParser(
 
             val actionDecline = actions.firstOrNull { isDeclineAction(it.title?.toString()) }?.actionIntent
             val actionAccept = actions.firstOrNull { isAcceptAction(it.title?.toString()) }?.actionIntent
-            val actionSpeaker = actions.firstOrNull { isSpeakerAction(it.title?.toString()) }?.actionIntent
 
             val declineIntent = styleDeclineIntent
                 ?: styleHangUpIntent
@@ -120,11 +149,8 @@ class RichNotificationParser(
                 ?: notification.fullScreenIntent
                 ?: notification.contentIntent
 
-            val callType = extras.getInt(Notification.EXTRA_CALL_TYPE, -1)
             val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
             val hasExplicitAnswer = styleAnswerIntent != null || actionAccept != null
-            val isDeviceRinging = isSystemCallRinging(context)
-            val isDeviceInActiveCall = isSystemCallOffHook(context)
             val isOngoing = inferIsOngoingCall(
                 callType = callType,
                 hasExplicitAnswer = hasExplicitAnswer,
@@ -135,6 +161,11 @@ class RichNotificationParser(
                 isDeviceInActiveCall = isDeviceInActiveCall,
                 isDeviceRinging = isDeviceRinging
             )
+            val speakerActionIdx = resolveCallSpeakerActionIndex(
+                actionLabels = actions.map { it.title?.toString() },
+                isOngoing = isOngoing
+            )
+            val actionSpeaker = actions.getOrNull(speakerActionIdx)?.actionIntent
             val isDialingOutgoing = isOngoing && isOutgoingDialingCall(
                 callType = callType,
                 hasExplicitAnswer = hasExplicitAnswer,
@@ -170,13 +201,18 @@ class RichNotificationParser(
                 declineIntent = declineIntent,
                 contentIntent = notification.contentIntent ?: notification.fullScreenIntent,
                 speakerIntent = actionSpeaker,
+                isOutgoing = isDialingOutgoing,
+                notificationKey = id,
                 autoExpandOnArrival = !isOngoing
             )
         }
 
-        // 2. Navigasyon (Google Maps, Yandex, Waze veya CATEGORY_NAVIGATION)
-        if (isNavigationNotification(pkg, notification.category)) {
-            val navScraped = if (subText.isEmpty() || scrapedTurnIcon == null) {
+        // 2. Navigasyon (Yalnızca gerçek bir harita uygulamasında AKTİF ROTA başlatıldığında)
+        val isOngoingSession = (notification.flags and (
+            Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE
+            )) != 0
+        if (isOngoingSession && isCandidateNavigationPackage(pkg, notification.category)) {
+            val navScraped = if (subText.isEmpty() || scrapedTurnIcon == null || (title.isEmpty() && effectiveBody.isEmpty())) {
                 if (scrapedContent.allTexts.isNotEmpty() && scrapedContent.primaryIcon != null) {
                     scrapedContent
                 } else {
@@ -185,20 +221,40 @@ class RichNotificationParser(
             } else {
                 scrapedContent
             }
-            val turnIcon = scrapedTurnIcon ?: navScraped.primaryIcon ?: iconCache.getOrLoad(context, pkg, largeIcon)
+            val effectiveNavTitle = title.ifEmpty { navScraped.firstText }
+            val effectiveNavBody = effectiveBody.ifEmpty { navScraped.secondText }
             val extraScrapedText = navScraped.allTexts.drop(2).joinToString(" • ")
             val effectiveSubText = listOf(subText, infoText, summaryText, extraScrapedText)
                 .filter { it.isNotBlank() }
                 .joinToString(" • ")
-            return parseNavigationPayload(
-                id = id,
-                title = title,
-                body = effectiveBody,
-                subText = effectiveSubText,
-                shortCriticalText = shortCriticalText,
-                turnIcon = turnIcon,
-                contentIntent = notification.contentIntent
-            )
+            val actionLabels = notification.actions.orEmpty().map { it.title?.toString() }
+
+            if (isActiveMapRouteNotification(
+                    pkg = pkg,
+                    category = notification.category,
+                    notificationFlags = notification.flags,
+                    channelId = notification.channelId,
+                    groupKey = notification.group,
+                    title = effectiveNavTitle,
+                    body = effectiveNavBody,
+                    subText = effectiveSubText,
+                    shortCriticalText = shortCriticalText,
+                    actionLabels = actionLabels
+                )
+            ) {
+                val turnIcon = scrapedTurnIcon
+                    ?: navScraped.primaryIcon
+                    ?: iconCache.getOrLoad(context, pkg, largeIcon)
+                return parseNavigationPayload(
+                    id = id,
+                    title = effectiveNavTitle,
+                    body = effectiveNavBody,
+                    subText = effectiveSubText,
+                    shortCriticalText = shortCriticalText,
+                    turnIcon = turnIcon,
+                    contentIntent = notification.contentIntent
+                )
+            }
         }
 
         // 3. Zamanlayıcı / Kronometre (EXTRA_SHOW_CHRONOMETER)
@@ -219,6 +275,12 @@ class RichNotificationParser(
         val otpCode = extractOtpCodeIfPresent(title, effectiveBody)
             ?: if (tickerText.isNotEmpty() && tickerText != effectiveBody) {
                 extractOtpCodeIfPresent(title, tickerText)
+            } else {
+                null
+            }
+            ?: if (previousMessagingText.isNotEmpty() && messagingText.isNotEmpty()) {
+                // Gönderici "Doğrulama kodunuz:" ve "482910" metinlerini ardışık 2 balon olarak attıysa:
+                extractSplitBubbleOtp(previousMessage = previousMessagingText, latestMessage = messagingText)
             } else {
                 null
             }
@@ -281,11 +343,14 @@ class RichNotificationParser(
     ): IslandPayload.Navigation {
         val combined = "$title $body $subText"
 
-        // Manevra mesafesi: Önce shortCriticalText, yoksa Regex ile "250 m" / "1,4 km"
+        // Manevra mesafesi: Önce title/body/shortCriticalText, yoksa subText içindeki mesafe veya kalan süre
         val distanceMatch = DISTANCE_REGEX.find(title)?.value
             ?: DISTANCE_REGEX.find(body)?.value
             ?: shortCriticalText.takeIf { DISTANCE_REGEX.containsMatchIn(it) }
-            ?: title.takeIf { it.length <= 10 }.orEmpty()
+            ?: DISTANCE_REGEX.find(subText)?.value
+            ?: DURATION_REGEX.find(subText)?.value
+            ?: DURATION_REGEX.find(combined)?.value
+            ?: title.takeIf { it.length in 1..10 }.orEmpty()
 
         val maneuverDistance = distanceMatch.ifEmpty { "Rota" }
 
@@ -450,16 +515,146 @@ class RichNotificationParser(
         val allTexts: List<String> = emptyList()
     )
 
-    private fun isIncomingCallNotification(notification: Notification, extras: Bundle): Boolean {
+    internal fun isIncomingCallNotification(notification: Notification, extras: Bundle): Boolean {
         if (notification.category == Notification.CATEGORY_CALL) return true
         val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
         if (template.contains("CallStyle")) return true
         return extras.containsKey("android.callType")
     }
 
-    private fun isNavigationNotification(pkg: String, category: String?): Boolean {
-        if (category == Notification.CATEGORY_NAVIGATION) return true
-        return pkg in NAVIGATION_PACKAGES
+    internal fun isMissedCallHistoryNotification(
+        notificationFlags: Int,
+        callType: Int,
+        title: String,
+        body: String,
+        subText: String,
+        isDeviceRinging: Boolean,
+        isDeviceInActiveCall: Boolean
+    ): Boolean {
+        if (isDeviceRinging || isDeviceInActiveCall) return false
+        val isOngoingFlag = (notificationFlags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (isOngoingFlag) return false
+        if (callType == Notification.CallStyle.CALL_TYPE_INCOMING ||
+            callType == Notification.CallStyle.CALL_TYPE_ONGOING ||
+            callType == Notification.CallStyle.CALL_TYPE_SCREENING
+        ) {
+            return false
+        }
+        val combined = normalizeForOtpSearch("$title $body $subText")
+        return combined.contains("cevapsiz arama") ||
+            combined.contains("cevapsiz cagri") ||
+            combined.contains("missed call") ||
+            combined.contains("yanitsiz cagri")
+    }
+
+    internal fun isScreenOrMediaRecordingNotification(
+        pkg: String,
+        channelId: String?,
+        groupKey: String?,
+        title: String,
+        body: String
+    ): Boolean {
+        val lowPkg = pkg.lowercase(Locale.ROOT)
+        val lowChannel = channelId.orEmpty().lowercase(Locale.ROOT)
+        val lowGroup = groupKey.orEmpty().lowercase(Locale.ROOT)
+        if (lowPkg.contains("smartcapture") ||
+            lowPkg.contains("screenrecorder") ||
+            lowPkg.contains("screen_recorder") ||
+            lowPkg.contains("voicerecorder") ||
+            lowPkg.contains("soundrecorder") ||
+            lowPkg.contains("voicenote") ||
+            lowChannel.contains("recording_screen") ||
+            lowChannel.contains("screen_record") ||
+            lowGroup.contains("screen_recorder")
+        ) {
+            return true
+        }
+        val normText = normalizeForOtpSearch("$title $body")
+        return normText.contains("ekran kaydediliyor") ||
+            normText.contains("ekran kaydi") ||
+            normText.contains("screen recording") ||
+            normText.contains("recording screen")
+    }
+
+    private fun isExcludedNonMapPackage(lowPkg: String): Boolean {
+        if (lowPkg.isEmpty()) return true
+        return EXCLUDED_NON_MAP_PREFIXES.any { prefix ->
+            lowPkg == prefix || lowPkg.startsWith("$prefix.")
+        }
+    }
+
+    internal fun isCandidateNavigationPackage(pkg: String, category: String?): Boolean {
+        val lowPkg = pkg.lowercase(Locale.ROOT)
+        if (lowPkg in NAVIGATION_PACKAGES) return true
+        if (isExcludedNonMapPackage(lowPkg)) return false
+        return category == Notification.CATEGORY_NAVIGATION
+    }
+
+    internal fun isActiveMapRouteNotification(
+        pkg: String,
+        category: String?,
+        notificationFlags: Int,
+        channelId: String? = null,
+        groupKey: String? = null,
+        title: String = "",
+        body: String = "",
+        subText: String = "",
+        shortCriticalText: String = "",
+        actionLabels: List<String?> = emptyList()
+    ): Boolean {
+        if (isScreenOrMediaRecordingNotification(pkg, channelId, groupKey, title, body)) {
+            return false
+        }
+
+        // Gerçek aktif navigasyon her zaman ön plan servisi / devam eden (ONGOING) bildirimdir;
+        // yorum, mekan önerisi, park yeri veya pasif trafik uyarıları AUTO_CANCEL olup ONGOING değildir.
+        val isOngoingSession = (notificationFlags and (
+            Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE
+            )) != 0
+        if (!isOngoingSession) return false
+
+        val lowPkg = pkg.lowercase(Locale.ROOT)
+        val isKnownMapApp = lowPkg in NAVIGATION_PACKAGES
+        if (!isKnownMapApp) {
+            if (isExcludedNonMapPackage(lowPkg)) return false
+            if (category != Notification.CATEGORY_NAVIGATION) return false
+        }
+
+        val rawCombined = "$title $body $subText $shortCriticalText"
+        val normCombined = normalizeForOtpSearch(rawCombined)
+
+        // Harita uygulamalarının aktif rota dışındaki ONGOING bildirimlerini (çevrimdışı harita indirme,
+        // canlı konum paylaşımı, boşta arka plan servisi) kesin olarak ele:
+        if (NON_ROUTE_MAP_NOISE_REGEX.containsMatchIn(normCombined)) {
+            return false
+        }
+
+        val hasDistance = DISTANCE_REGEX.containsMatchIn(rawCombined)
+        val hasManeuverKeyword = ROUTE_MANEUVER_REGEX.containsMatchIn(normCombined)
+        val hasDurationAndArrival = DURATION_REGEX.containsMatchIn(rawCombined) &&
+            CLOCK_TIME_REGEX.containsMatchIn(rawCombined)
+        val hasExitNavigationAction = actionLabels.any { isExitNavigationAction(it) }
+
+        return if (isKnownMapApp || MAP_PACKAGE_HINT_REGEX.containsMatchIn(lowPkg)) {
+            hasDistance || hasManeuverKeyword || hasDurationAndArrival || hasExitNavigationAction
+        } else {
+            // Bilinmeyen üçüncü parti bir paket CATEGORY_NAVIGATION kullanıyorsa hem fiziksel mesafe
+            // hem de açık yönlendirme/manevra ifadesi zorunludur:
+            hasDistance && hasManeuverKeyword
+        }
+    }
+
+    private fun isExitNavigationAction(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val l = normalizeForOtpSearch(label)
+        return l.contains("navigasyondan cik") ||
+            l.contains("navigasyonu kapat") ||
+            l.contains("navigasyonu durdur") ||
+            l.contains("rotayi bitir") ||
+            l.contains("yol tarifini kapat") ||
+            l.contains("exit navigation") ||
+            l.contains("stop navigation") ||
+            l.contains("cancel navigation")
     }
 
     private fun isDeliveryOrProgressNotification(
@@ -510,6 +705,38 @@ class RichNotificationParser(
             return textLines.lastOrNull()?.toString()?.trim().orEmpty()
         }
         return ""
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractPreviousMessagingText(extras: Bundle): String {
+        val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        if (messages == null || messages.size < 2) return ""
+        var seenLatestNonEmpty = false
+        for (i in messages.indices.reversed()) {
+            val bundle = messages[i] as? Bundle ?: continue
+            val msgText = bundle.getCharSequence("text")?.toString()?.trim().orEmpty()
+            if (msgText.isNotEmpty()) {
+                if (!seenLatestNonEmpty) {
+                    seenLatestNonEmpty = true
+                } else {
+                    return msgText
+                }
+            }
+        }
+        return ""
+    }
+
+    internal fun extractSplitBubbleOtp(previousMessage: String, latestMessage: String): String? {
+        if (previousMessage.isBlank() || latestMessage.isBlank()) return null
+        if (!OTP_CANDIDATE_REGEX.containsMatchIn(latestMessage)) return null
+        val normPrev = normalizeForOtpSearch(previousMessage)
+        if (!OTP_KEYWORD_REGEX.containsMatchIn(normPrev)) return null
+        if (OTP_NEGATIVE_CONTEXT_REGEX.containsMatchIn(normPrev) &&
+            !OTP_STRONG_AUTH_REGEX.containsMatchIn(normPrev)
+        ) {
+            return null
+        }
+        return findBestOtpCandidateInText(latestMessage, hasExternalKeywordContext = true)
     }
 
     @Suppress("DEPRECATION")
@@ -594,16 +821,20 @@ class RichNotificationParser(
             ?: if (body.isNotBlank() && title.length > 8) findBestOtpCandidateInText(title) else null
     }
 
-    private fun findBestOtpCandidateInText(sourceText: String): String? {
+    private fun findBestOtpCandidateInText(
+        sourceText: String,
+        hasExternalKeywordContext: Boolean = false
+    ): String? {
         val normalizedSource = normalizeForOtpSearch(sourceText)
         val keywordPositions = OTP_KEYWORD_REGEX.findAll(normalizedSource)
             .map { it.range }
             .toList()
 
-        // Tarih aralıklarını (ör. 08.11.2026 veya 2026-11-08) önceden işaretle
-        val excludedRanges = ArrayList<IntRange>(4)
+        // Tarih, saat ve ondalıklı tutar aralıklarını önceden işaretle
+        val excludedRanges = ArrayList<IntRange>(6)
         DATE_PATTERN_REGEX.findAll(normalizedSource).forEach { excludedRanges.add(it.range) }
         DECIMAL_AMOUNT_REGEX.findAll(normalizedSource).forEach { excludedRanges.add(it.range) }
+        CLOCK_TIME_REGEX.findAll(normalizedSource).forEach { excludedRanges.add(it.range) }
 
         var bestCode: String? = null
         var bestScore = Int.MIN_VALUE
@@ -614,11 +845,16 @@ class RichNotificationParser(
                 continue
             }
 
-            // G-591024 veya 482-910 veya 482910 formatından yalnızca rakamları çıkar
+            // G-591024, 482-910, 482 910 veya 482910 formatından yalnızca rakamları çıkar
             val cleanDigits = match.value.filter { it.isDigit() }
             if (cleanDigits.length !in 4..8) continue
 
-            // Operatör B-kodu (B001, B002, B016, M001) veya telefon/kart numarası parçası kontrolü
+            // Çağrı merkezi numaralarını (444xxxx, 0850xxxx) kesin olarak ele
+            if (CALL_CENTER_NUMBER_REGEX.matches(cleanDigits)) {
+                continue
+            }
+
+            // Operatör B-kodu (B001, B002, B016, M001) kontrolü
             val prefixStart = (range.first - 2).coerceAtLeast(0)
             val immediatePrefix = normalizedSource.substring(prefixStart, range.first)
             if (OPERATOR_CODE_PREFIX_REGEX.containsMatchIn(immediatePrefix + cleanDigits)) {
@@ -627,8 +863,21 @@ class RichNotificationParser(
 
             val windowBeforeStart = (range.first - 24).coerceAtLeast(0)
             val contextBefore = normalizedSource.substring(windowBeforeStart, range.first)
-            val windowAfterEnd = (range.last + 1 + 24).coerceAtMost(normalizedSource.length)
-            val contextAfter = normalizedSource.substring((range.last + 1).coerceAtMost(normalizedSource.length), windowAfterEnd)
+            val afterIdx = (range.last + 1).coerceAtMost(normalizedSource.length)
+            val windowAfterEnd = (afterIdx + 24).coerceAtMost(normalizedSource.length)
+            val contextAfter = normalizedSource.substring(afterIdx, windowAfterEnd)
+
+            // Boşluklu 3+3 eşleşmesi aslında telefon numarasının parçasıysa (ör. "532 123 45 67") ele
+            if (match.value.contains(' ') && PHONE_CONTINUATION_AFTER_REGEX.containsMatchIn(contextAfter)) {
+                continue
+            }
+
+            // Yıl ifadelerini ("2026 yılı", "2026'da") ele
+            if (cleanDigits.length == 4 && cleanDigits.startsWith("20") &&
+                YEAR_CONTEXT_AFTER_REGEX.containsMatchIn(contextAfter)
+            ) {
+                continue
+            }
 
             // Para birimi (TL, TRY, USD, EUR, ₺, $, €) ile biten veya başlayan tutarları kesin olarak ele
             if (CURRENCY_AFTER_REGEX.containsMatchIn(contextAfter) ||
@@ -638,32 +887,39 @@ class RichNotificationParser(
             }
 
             var score = when (cleanDigits.length) {
-                6 -> 30
-                5 -> 20
-                4 -> 12
-                else -> 10
+                6 -> 32
+                5 -> 22
+                4 -> 14
+                else -> 12
             }
 
-            // Tireli veya G- ön ekli gerçek OTP formatlarına ("G-591024", "482-910") ekstra puan
-            if (match.value.startsWith("G-", ignoreCase = true) || match.value.contains('-')) {
+            // Tireli, boşluklu (3+3) veya G- ön ekli gerçek OTP formatlarına ekstra puan
+            if (match.value.startsWith("G-", ignoreCase = true) ||
+                match.value.contains('-') ||
+                match.value.contains(' ')
+            ) {
                 score += 25
             }
 
-            // Kart son 4 hanesi ("sonu 4512", "4512 ile biten", "4512 nolu") cezası
+            // Kart son 4 hanesi veya sipariş/takip numarası cezası
             if (CARD_OR_ORDER_CONTEXT_BEFORE_REGEX.containsMatchIn(contextBefore) ||
                 CARD_OR_ORDER_CONTEXT_AFTER_REGEX.containsMatchIn(contextAfter)
             ) {
                 score -= 55
             }
 
-            // Anahtar kelimelere ("verification", "code", "parola", "sifre", "otp", "kod") yakınlık puanı
+            if (hasExternalKeywordContext && keywordPositions.isEmpty()) {
+                score += 35
+            }
+
+            // Anahtar kelimelere yakınlık puanı
             for (kwRange in keywordPositions) {
                 val distAfterKeyword = range.first - kwRange.last
                 val distBeforeKeyword = kwRange.first - range.last
                 when {
-                    distAfterKeyword in 0..28 -> score += 50
+                    distAfterKeyword in 0..32 -> score += 50
                     distBeforeKeyword in 0..24 -> score += 42
-                    distAfterKeyword in 29..60 -> score += 20
+                    distAfterKeyword in 33..72 -> score += 20
                 }
             }
 
@@ -727,7 +983,7 @@ class RichNotificationParser(
     }
 
     @Suppress("DEPRECATION")
-    private fun isSystemCallOffHook(context: Context): Boolean {
+    internal fun isSystemCallOffHook(context: Context): Boolean {
         val telephonyState = runCatching {
             val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
             when (tm?.callState) {
@@ -882,7 +1138,118 @@ class RichNotificationParser(
     internal fun isSpeakerAction(label: String?): Boolean {
         if (label.isNullOrBlank()) return false
         val l = normalizeForOtpSearch(label)
-        return l.contains("hoparlor") || l.contains("speaker") || l.contains("ses cikisi") || l.contains("audio")
+        return l.contains("hoparlor") ||
+            l.contains("speaker") ||
+            l.contains("ses cikisi") ||
+            l.contains("audio") ||
+            l.contains("earpiece") ||
+            l.contains("ahize") ||
+            l.contains("handset") ||
+            l.contains("telefon") ||
+            l.contains("phone") ||
+            l.contains("bluetooth") ||
+            l.contains("kulaklik") ||
+            l.contains("loudspeaker") ||
+            label.contains("مكبر")
+    }
+
+    internal fun isMuteAction(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val l = normalizeForOtpSearch(label)
+        return l.contains("sessiz") ||
+            l.contains("mute") ||
+            l.contains("mikrofon") ||
+            l.contains("mic") ||
+            l.contains("sustur")
+    }
+
+    internal fun isHoldAction(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val l = normalizeForOtpSearch(label)
+        return l.contains("beklet") ||
+            l.contains("hold") ||
+            l.contains("devam") ||
+            l.contains("resume")
+    }
+
+    internal fun resolveCallSpeakerActionIndex(
+        actionLabels: List<String?>,
+        isOngoing: Boolean
+    ): Int {
+        val explicitIdx = actionLabels.indexOfFirst { label ->
+            if (isOngoing) {
+                isSpeakerAction(label) && !isDeclineAction(label) && !isMuteAction(label)
+            } else {
+                if (label.isNullOrBlank()) {
+                    false
+                } else {
+                    val l = normalizeForOtpSearch(label)
+                    l.contains("hoparlor") ||
+                        l.contains("speaker") ||
+                        l.contains("loudspeaker") ||
+                        l.contains("ses cikisi") ||
+                        label.contains("مكبر")
+                }
+            }
+        }
+        if (explicitIdx >= 0) return explicitIdx
+
+        // Aktif görüşmede ses rotası aksiyonunda bağlı Bluetooth kulaklığın adı ("Galaxy Buds3 Pro" vb.)
+        // yazıyorsa Sonlandır / Sessiz / Beklet / Yanıtla / Mesaj dışındaki aksiyonu seç:
+        if (isOngoing && actionLabels.size >= 2) {
+            return actionLabels.indexOfFirst { label ->
+                !label.isNullOrBlank() &&
+                    !isDeclineAction(label) &&
+                    !isMuteAction(label) &&
+                    !isHoldAction(label) &&
+                    !isAcceptAction(label) &&
+                    !isReplyAction(label)
+            }
+        }
+        return -1
+    }
+
+    internal fun isRemoteSpeakerViewCandidate(
+        idEntryName: String?,
+        contentDescription: String?
+    ): Boolean {
+        val normId = normalizeForOtpSearch(idEntryName.orEmpty())
+        val normDesc = normalizeForOtpSearch(contentDescription.orEmpty())
+        val combined = "$normId $normDesc"
+        if (combined.isBlank()) return false
+
+        val isNegativeButton = combined.contains("end") ||
+            combined.contains("disconnect") ||
+            combined.contains("decline") ||
+            combined.contains("reject") ||
+            combined.contains("hangup") ||
+            combined.contains("hang_up") ||
+            combined.contains("sonlandir") ||
+            (combined.contains("kapat") && (
+                combined.contains("mikrofon") ||
+                    combined.contains("cagri") ||
+                    combined.contains("arama")
+                )) ||
+            combined.contains("mute") ||
+            combined.contains("sessiz") ||
+            combined.contains("mikrofon") ||
+            combined.contains("record") ||
+            combined.contains("kayit") ||
+            combined.contains("keypad") ||
+            combined.contains("dialpad") ||
+            combined.contains("hold") ||
+            combined.contains("beklet") ||
+            combined.contains("video")
+        if (isNegativeButton) return false
+
+        val hasSpeakerId = normId.contains("speaker") ||
+            normId.contains("audio_btn") ||
+            normId.contains("audio_button") ||
+            normId.contains("audio_route") ||
+            normId.contains("route_btn") ||
+            normId.contains("loud")
+        val hasSpeakerDesc = !contentDescription.isNullOrBlank() && isSpeakerAction(contentDescription)
+        return hasSpeakerId || hasSpeakerDesc
     }
 
     private fun resolveAppLabel(context: Context, packageName: String): String {
@@ -914,20 +1281,23 @@ class RichNotificationParser(
         )
         private val CLOCK_TIME_REGEX = Regex("""\b([01]?\d|2[0-3]):[0-5]\d\b""")
 
-        // Kullanıcının belirttiği anahtar kelimeler ("verification", "code", "parola", "şifre", "otp", "kod", "sifre")
-        // ve Türkçe çekim eklerini (kodunuz, şifreniz, parolanız vb.) yakalayan normalize edilmiş Regex:
+        // Türkçe ve İngilizce OTP / 3D Secure / PIN / Tek Kullanımlık Şifre anahtar kelimeleri
+        // (kodunuzu, tek kullanımlık, giriş anahtarınız, PIN, one-time password, 2FA dahil):
         private val OTP_KEYWORD_REGEX = Regex(
-            """\b(?:verification|code(?:s)?|passcode|parola\w*|sifre\w*|otp|kod(?:u|un|unuz|lar\w*)?|dogrulama|onay\s+kod\w*|guvenlik\s+kod\w*)\b"""
+            """\b(?:verification|verify|code(?:s)?|passcode\w*|password\w*|pin\b|one[\s-]?time|2fa|auth(?:enticator|entication)?|parola\w*|sifre\w*|otp|kod\w*|dogrulama\w*|onay(?:\s+(?:kod\w*|sifre\w*|numara\w*|parola\w*)|lama\w*|\b)|guvenlik\s+(?:kod\w*|anahtar\w*|numara\w*)|tek\s+kullanim\w*|3d\s*secure|(?:giris|oturum)\s+anahtar\w*)\b"""
         )
         private val OTP_STRONG_AUTH_REGEX = Regex(
-            """\b(?:verification|otp|passcode|dogrulama|tek\s+kullanim\w*|3d\s*secure|giris|login|iki\s+asamali|2fa)\b"""
+            """\b(?:verification|otp|passcode|one[\s-]?time|dogrulama|tek\s+kullanim\w*|3d\s*secure|giris|login|iki\s+asamali|2fa|pin\b)\b"""
         )
         private val OTP_NEGATIVE_CONTEXT_REGEX = Regex(
-            """\b(?:indirim\s+kod\w*|promosyon\s+kod\w*|kupon\s+kod\w*|kampanya\s+kod\w*|hata\s+kod\w*|error\s+code|posta\s+kod\w*|zip\s*code|barkod)\b"""
+            """\b(?:indirim\s+kod\w*|promosyon\s+kod\w*|kupon\s+kod\w*|kampanya\s+kod\w*|hata\s+kod\w*|error\s+code|posta\s+kod\w*|zip\s*code|barkod|takip\s+numara\w*|kargo\s+takip)\b"""
         )
         private val OTP_CANDIDATE_REGEX = Regex(
-            """\b(?:[Gg]-\d{4,8}|\d{3}-\d{3}|\d{4,8})\b"""
+            """\b(?:[Gg]-\d{4,8}|\d{3}[-\s]\d{3}|\d{4}[-\s]\d{4}|\d{4,8})\b"""
         )
+        private val CALL_CENTER_NUMBER_REGEX = Regex("""^(?:444\d{4}|0?850\d+)$""")
+        private val PHONE_CONTINUATION_AFTER_REGEX = Regex("""^\s+\d{2,4}\b""")
+        private val YEAR_CONTEXT_AFTER_REGEX = Regex("""^\s*(?:yil\w*|sene\w*|sezon\w*)""")
         private val DATE_PATTERN_REGEX = Regex(
             """\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b"""
         )
@@ -948,12 +1318,56 @@ class RichNotificationParser(
             """^\s*(?:ile\s+biten|no['’]?lu|nolu|numarali)"""
         )
 
-        private val NAVIGATION_PACKAGES = setOf(
+        internal val NAVIGATION_PACKAGES = setOf(
             "com.google.android.apps.maps",
+            "com.google.android.apps.mapslite",
             "com.waze",
             "ru.yandex.yandexnavi",
             "ru.yandex.yandexmaps",
-            "com.here.app.maps"
+            "com.here.app.maps",
+            "com.huawei.maps.app",
+            "app.organicmaps",
+            "net.osmand",
+            "net.osmand.plus",
+            "com.sygic.aura",
+            "com.tomtom.gplay.navapp",
+            "com.tomtom.amigo",
+            "com.mapfactor.navigator",
+            "com.basarsoft.yolbil",
+            "tr.gov.kgm.yolbil"
+        )
+
+        private val EXCLUDED_NON_MAP_PREFIXES = listOf(
+            "android",
+            "com.android",
+            "com.samsung",
+            "com.sec",
+            "com.miui",
+            "com.xiaomi",
+            "com.oplus",
+            "com.coloros",
+            "com.oneplus",
+            "com.whatsapp",
+            "com.instagram",
+            "org.telegram",
+            "com.spotify",
+            "com.google.android.youtube",
+            "com.google.android.gms",
+            "com.google.android.dialer",
+            "com.strava",
+            "com.garmin"
+        )
+
+        private val MAP_PACKAGE_HINT_REGEX = Regex(
+            """(?:maps|navi|navigation|gps|route|yolbil|osmand|sygic|tomtom|waze)"""
+        )
+
+        private val NON_ROUTE_MAP_NOISE_REGEX = Regex(
+            """\b(?:cevrimdisi\s+harita\w*|offline\s+map\w*|harita\w*\s+indir\w*|indiriliyor|downloading|harita\w*\s+guncelleniyor|updating\s+map\w*|konum\w*\s+paylas\w*|paylasiliyor|location\s+sharing|sharing\s+(?:your\s+)?location|waze\s+calisiyor|waze\s+is\s+running)\b"""
+        )
+
+        private val ROUTE_MANEUVER_REGEX = Regex(
+            """\b(?:saga|sola|donun|donus\w*|don\b|duz\s+devam|ilerleyin|ilerle\b|cikis\w*|kavsak\w*|kavsag\w*|yonune|yonunde|hedef\w*|varis|rota\s+yeniden|yeniden\s+hesaplaniyor|gps\s+araniyor|u\s+donusu|serit\w*|otoyol\w*|turn\s+left|turn\s+right|slight\s+left|slight\s+right|sharp\s+left|sharp\s+right|keep\s+left|keep\s+right|continue\s+on|continue\s+straight|head\s+(?:north|south|east|west|toward)|exit\b|roundabout|merge\b|u-turn|rerouting|searching\s+for\s+gps|arriving|eta\b|towards|onto\b)\b"""
         )
 
         private val DELIVERY_PACKAGES = setOf(

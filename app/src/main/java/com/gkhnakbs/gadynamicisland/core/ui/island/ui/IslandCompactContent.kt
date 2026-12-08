@@ -66,8 +66,9 @@ fun IslandCompactContent(
     pillHeight: Dp = ObsidianMetrics.CompactHeight,
     expansionProgressProvider: () -> Float = { 1f }
 ) {
-    val badgeIconSize = (pillHeight - 12.dp).coerceIn(24.dp, 30.dp)
-    val waveformHeight = (pillHeight * 0.44f).coerceIn(16.dp, 20.dp)
+    val maxBadgeForHeight = (pillHeight - 8.dp).coerceAtLeast(18.dp)
+    val badgeIconSize = (pillHeight - 12.dp).coerceIn(24.dp.coerceAtMost(maxBadgeForHeight), 30.dp)
+    val waveformHeight = (pillHeight * 0.44f).coerceIn(14.dp, 20.dp)
     var previousPayloadId by remember { mutableStateOf(payload.id) }
     val payloadRevealAnim = remember { Animatable(1f) }
 
@@ -408,24 +409,7 @@ fun IslandPayloadBadgeIcon(
             is IslandPayload.IncomingCall -> ObsidianSymbol.CALL
             is IslandPayload.Timer -> ObsidianSymbol.TIMER
             is IslandPayload.Delivery -> ObsidianSymbol.TWO_WHEELER
-            is IslandPayload.TransientSystemAlert -> {
-                when {
-                    payload.id == "hw_torch_control" || payload.id == "hardware_torch_card" ->
-                        ObsidianSymbol.FLASHLIGHT_ON
-                    payload.id == "hw_ringer_normal" ->
-                        ObsidianSymbol.VOLUME_UP
-                    payload.id.startsWith("hw_ringer_") || payload.id.startsWith("ringer_") ->
-                        ObsidianSymbol.NOTIFICATIONS_OFF
-                    payload.id.startsWith("hw_bt_") || payload.id.startsWith("buds_") ->
-                        ObsidianSymbol.HEADPHONES
-                    payload.badgeText.contains("✓") ->
-                        ObsidianSymbol.CHECK
-                    !payload.copyableText.isNullOrBlank() ->
-                        ObsidianSymbol.VERIFIED_USER
-                    else ->
-                        ObsidianSymbol.BOLT
-                }
-            }
+            is IslandPayload.TransientSystemAlert -> resolveTransientAlertSymbol(payload)
             is IslandPayload.NotchShelf -> ObsidianSymbol.WIDGETS
         }
         Box(
@@ -590,9 +574,16 @@ private fun CompactLiveCallDurationText(call: IslandPayload.IncomingCall) {
 
 internal fun extractCompactCallerLabel(callerName: String): String {
     val trimmed = callerName.trim()
-    if (trimmed.isEmpty()) return "Arama"
+    if (trimmed.isEmpty() ||
+        trimmed.equals("Gelen Arama", ignoreCase = true) ||
+        trimmed.equals("Giden Arama", ignoreCase = true)
+    ) {
+        return "Arama"
+    }
     val firstWord = trimmed.substringBefore(' ').trim()
-    return if (firstWord.length >= 2 && !firstWord.all { it.isDigit() || it == '+' }) {
+    return if (firstWord.length >= 2 &&
+        !firstWord.all { it.isDigit() || it == '+' || it == '(' || it == ')' || it == '-' }
+    ) {
         firstWord
     } else {
         trimmed
@@ -613,5 +604,30 @@ internal fun usesWideCompactWidth(payload: IslandPayload): Boolean {
         is IslandPayload.IncomingCall -> payload.isOngoing
         is IslandPayload.TransientSystemAlert -> isOtpTransientAlert(payload)
         else -> false
+    }
+}
+
+internal fun resolveTransientAlertSymbol(payload: IslandPayload.TransientSystemAlert): ObsidianSymbol {
+    return when {
+        payload.id == "hw_torch_control" || payload.id == "hardware_torch_card" ->
+            ObsidianSymbol.FLASHLIGHT_ON
+        payload.id == "hw_ringer_normal" ->
+            ObsidianSymbol.VOLUME_UP
+        payload.id == "hw_ringer_vibrate" || payload.id.startsWith("ringer_vibrate") ->
+            ObsidianSymbol.VIBRATION
+        payload.id == "hw_ringer_silent" ||
+            payload.id.startsWith("hw_ringer_") ||
+            payload.id.startsWith("ringer_") ->
+            ObsidianSymbol.VOLUME_OFF
+        payload.id.startsWith("hw_bt_") || payload.id.startsWith("buds_") ->
+            ObsidianSymbol.HEADPHONES
+        payload.id.startsWith("nfc_") ->
+            ObsidianSymbol.CONTACTLESS
+        payload.badgeText.contains("✓") ->
+            ObsidianSymbol.CHECK
+        !payload.copyableText.isNullOrBlank() ->
+            ObsidianSymbol.VERIFIED_USER
+        else ->
+            ObsidianSymbol.BOLT
     }
 }

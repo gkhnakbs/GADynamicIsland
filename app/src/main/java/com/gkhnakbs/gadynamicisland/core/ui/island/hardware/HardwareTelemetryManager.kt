@@ -1,18 +1,28 @@
 package com.gkhnakbs.gadynamicisland.core.ui.island.hardware
 
 import android.Manifest
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.SystemClock
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
+import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
+import com.gkhnakbs.gadynamicisland.core.ui.island.core.TelephonyControlActions
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
@@ -51,17 +61,25 @@ class HardwareTelemetryManager(
     private val orchestrator: IslandEventOrchestrator,
     val torchController: TorchStrengthController = TorchStrengthController(context, orchestrator),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-) {
+) : TelephonyControlActions {
     private val batteryManager: BatteryManager? = context.getSystemService(BatteryManager::class.java)
     private val audioManager: AudioManager? = context.getSystemService(AudioManager::class.java)
+    private val telephonyManager: TelephonyManager? = context.getSystemService(TelephonyManager::class.java)
     private var isReceiverRegistered = false
+    private var isTelephonyCallbackRegistered = false
+    private var isCommDeviceListenerRegistered = false
+    private var callStateCallback: TelephonyCallback? = null
+    private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
     private var powerSampleJob: Job? = null
 
     @Volatile
     private var lastReportedRingerMode: Int = -1
 
-    // Cihaz MAC Adresi -> Son bildirilen pil yüzdesi (Gereksiz yayın tekrarlarını önlemek için)
-    private val lastReportedBtBatteryMap = ConcurrentHashMap<String, Int>()
+    // Dual-transport (BR/EDR + LE) ve CSIP çift MAC'li kulaklıkları tek mantıksal oturumda birleştiren hakem
+    internal val bluetoothSessionTracker = BluetoothHeadsetSessionTracker()
+
+    // logicalKey -> taze pil yüzdesini bekleyen kısa gecikmeli "Bağlandı" işi
+    private val pendingBtConnectJobs = ConcurrentHashMap<String, Job>()
 
     private val hardwareReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -75,11 +93,27 @@ class HardwareTelemetryManager(
                 }
 
                 ACTION_BLUETOOTH_BATTERY_LEVEL_CHANGED -> {
-                    handleBluetoothBatteryChanged(intent, isNewConnection = false)
+                    handleBluetoothEvent(intent, BluetoothAudioEventType.BATTERY_LEVEL_CHANGED)
                 }
 
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                    handleBluetoothBatteryChanged(intent, isNewConnection = true)
+                    handleBluetoothEvent(intent, BluetoothAudioEventType.ACL_CONNECTED)
+                }
+
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                    handleBluetoothEvent(intent, BluetoothAudioEventType.ACL_DISCONNECTED)
+                }
+
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
+                    handleBluetoothEvent(intent, BluetoothAudioEventType.PROFILE_STATE_CHANGED, profileTag = "a2dp")
+                }
+
+                BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
+                    handleBluetoothEvent(intent, BluetoothAudioEventType.PROFILE_STATE_CHANGED, profileTag = "headset")
+                }
+
+                ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED -> {
+                    handleBluetoothEvent(intent, BluetoothAudioEventType.PROFILE_STATE_CHANGED, profileTag = "le_audio")
                 }
 
                 AudioManager.RINGER_MODE_CHANGED_ACTION,
@@ -92,15 +126,22 @@ class HardwareTelemetryManager(
 
     fun start() {
         torchController.start()
+        ensureTelephonyCallbackRegistered()
+        registerCommunicationDeviceListener()
         if (isReceiverRegistered) return
 
         lastReportedRingerMode = runCatching { audioManager?.ringerMode ?: -1 }.getOrDefault(-1)
+        seedAlreadyConnectedBluetoothAudio()
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
             addAction(ACTION_BLUETOOTH_BATTERY_LEVEL_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED)
             addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
             addAction(ACTION_INTERNAL_RINGER_MODE_CHANGED)
         }
@@ -120,9 +161,77 @@ class HardwareTelemetryManager(
     fun stop() {
         torchController.stop()
         powerSampleJob?.cancel()
+        pendingBtConnectJobs.values.forEach { it.cancel() }
+        pendingBtConnectJobs.clear()
+        if (isTelephonyCallbackRegistered) {
+            callStateCallback?.let { cb ->
+                runCatching { telephonyManager?.unregisterTelephonyCallback(cb) }
+            }
+            callStateCallback = null
+            isTelephonyCallbackRegistered = false
+        }
+        if (isCommDeviceListenerRegistered) {
+            commDeviceListener?.let { listener ->
+                runCatching { audioManager?.removeOnCommunicationDeviceChangedListener(listener) }
+            }
+            commDeviceListener = null
+            isCommDeviceListenerRegistered = false
+        }
         if (!isReceiverRegistered) return
         runCatching { context.unregisterReceiver(hardwareReceiver) }
         isReceiverRegistered = false
+    }
+
+    override fun onPhoneStatePermissionGranted() {
+        ensureTelephonyCallbackRegistered()
+    }
+
+    private fun ensureTelephonyCallbackRegistered() {
+        if (isTelephonyCallbackRegistered) return
+        val tm = telephonyManager ?: return
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val callback = IslandTelephonyCallback()
+        runCatching {
+            tm.registerTelephonyCallback(context.mainExecutor, callback)
+            callStateCallback = callback
+            isTelephonyCallbackRegistered = true
+        }
+    }
+
+    private fun registerCommunicationDeviceListener() {
+        if (isCommDeviceListenerRegistered) return
+        val am = audioManager ?: return
+        val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+            val isSpeaker = device?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            IslandServiceBridge.onHardwareCommunicationSpeakerChanged(isSpeaker)
+        }
+        runCatching {
+            am.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+            commDeviceListener = listener
+            isCommDeviceListenerRegistered = true
+        }
+    }
+
+    private inner class IslandTelephonyCallback :
+        TelephonyCallback(),
+        TelephonyCallback.CallStateListener {
+
+        private var isInitialCallback = true
+
+        override fun onCallStateChanged(state: Int) {
+            val initial = isInitialCallback
+            isInitialCallback = false
+            IslandServiceBridge.onDirectTelephonyCallState(
+                context = context,
+                callState = state,
+                rawPhoneNumber = null,
+                isInitialCallback = initial
+            )
+        }
     }
 
     fun destroy() {
@@ -175,82 +284,141 @@ class HardwareTelemetryManager(
         batteryScale = batteryScale
     )
 
-    @Suppress("DEPRECATION")
-    private fun handleBluetoothBatteryChanged(intent: Intent, isNewConnection: Boolean) {
-        val batteryLevel = intent.getIntExtra(EXTRA_BLUETOOTH_BATTERY_LEVEL, -1)
-        if (batteryLevel !in 0..100 && !isNewConnection) return
-
-        val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-        } else {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-        }
-
-        val address = runCatching { device?.address }.getOrNull() ?: "unknown_bt"
-        if (!isNewConnection && !shouldPublishBluetoothBatteryAlert(address, batteryLevel)) {
-            return
-        }
-        if (batteryLevel in 0..100) {
-            lastReportedBtBatteryMap[address] = batteryLevel
-        }
-
-        val deviceName = resolveSafeBluetoothDeviceName(device)
-        val effectivePct = if (batteryLevel in 0..100) {
-            batteryLevel
-        } else {
-            lastReportedBtBatteryMap[address] ?: return
-        }
-
-        val isLowBattery = effectivePct <= 20
-        val accent = if (isLowBattery) Color(0xFFFF453A) else Color(0xFF64D2FF)
-        val subtitle = if (isLowBattery) {
-            "Düşük Kulaklık Pili • %$effectivePct"
-        } else {
-            "Bağlandı • Kulaklık Pili %$effectivePct"
-        }
-
-        orchestrator.postTransientAlert(
-            IslandPayload.TransientSystemAlert(
-                id = "hw_bt_$address",
-                title = deviceName,
-                subtitle = subtitle,
-                badgeText = "%$effectivePct",
-                durationMillis = 3500L,
-                accentColor = accent
-            )
-        )
-    }
-
     /**
-     * Aynı kulaklık için her %1 değişimde bildirim spamlamamak adına:
-     * Yalnızca ilk kez raporlandığında veya kritik pil eşiklerine (%20, %10, %5)
-     * düşüldüğünde uyarı tetikler.
+     * Tüm Bluetooth yayınlarını (ACL bağlantı/kopma, pil, A2DP/HFP/LE Audio profil durumları)
+     * tek bir mantıksal kulaklık oturumu hakemine (BluetoothHeadsetSessionTracker) iletir.
+     * Böylece Samsung Galaxy Buds gibi çift kanallı / CSIP çift MAC'li kulaklıklar bağlandığında
+     * Dinamik Ada yalnızca bir kez açılır.
      */
-    internal fun shouldPublishBluetoothBatteryAlert(address: String, newLevel: Int): Boolean {
-        if (newLevel !in 0..100) return false
-        val previous = lastReportedBtBatteryMap[address]
-        if (previous == null) return true
-        if (previous == newLevel) return false
+    private fun handleBluetoothEvent(
+        intent: Intent,
+        eventType: BluetoothAudioEventType,
+        profileTag: String = ""
+    ) {
+        val device = extractBluetoothDevice(intent) ?: return
+        val snapshot = buildBluetoothSnapshot(device) ?: return
 
-        // Kritik düşük pil eşikleri
-        if (newLevel in listOf(20, 10, 5) && previous > newLevel) return true
-        // Şarj kutusundan çıkarılıp belirgin artış olduğunda (>= %15 fark)
-        if (abs(newLevel - previous) >= 15) return true
-        return false
+        val decision = bluetoothSessionTracker.onBluetoothEvent(
+            eventType = eventType,
+            device = snapshot,
+            transport = intent.getIntExtra(EXTRA_BLUETOOTH_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO),
+            batteryLevel = intent.getIntExtra(EXTRA_BLUETOOTH_BATTERY_LEVEL, -1),
+            profileState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1),
+            profileTag = profileTag,
+            nowMs = SystemClock.elapsedRealtime()
+        )
+        applyBluetoothDecision(decision)
     }
 
-    private fun resolveSafeBluetoothDeviceName(device: BluetoothDevice?): String {
-        if (device == null) return "Bluetooth Kulaklık"
-        val hasPermission = ContextCompat.checkSelfPermission(
+    private fun applyBluetoothDecision(decision: BluetoothHeadsetAlertDecision) {
+        when (decision) {
+            BluetoothHeadsetAlertDecision.Ignore -> Unit
+
+            is BluetoothHeadsetAlertDecision.PublishAlert -> {
+                pendingBtConnectJobs.remove(decision.logicalKey)?.cancel()
+                orchestrator.postTransientAlert(decision.alert)
+            }
+
+            is BluetoothHeadsetAlertDecision.CancelPendingConnectAlert -> {
+                pendingBtConnectJobs.remove(decision.logicalKey)?.cancel()
+            }
+
+            is BluetoothHeadsetAlertDecision.SchedulePendingConnectAlert -> {
+                val key = decision.logicalKey
+                pendingBtConnectJobs.remove(key)?.cancel()
+                pendingBtConnectJobs[key] = scope.launch {
+                    delay(decision.delayMs)
+                    pendingBtConnectJobs.remove(key)
+                    val knownAddresses = bluetoothSessionTracker.resolveKnownAddressesForKey(key)
+                    val timeoutDecision = bluetoothSessionTracker.onPendingConnectTimeout(
+                        logicalKey = key,
+                        isActiveAudioOutput = isAnyAddressActiveAudioOutput(knownAddresses),
+                        nowMs = SystemClock.elapsedRealtime()
+                    )
+                    if (timeoutDecision is BluetoothHeadsetAlertDecision.PublishAlert) {
+                        orchestrator.postTransientAlert(timeoutDecision.alert)
+                    }
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+        }.getOrNull()
+    }
+
+    private fun hasBluetoothConnectPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.BLUETOOTH_CONNECT
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasPermission) return "Bluetooth Kulaklık"
+    }
 
-        return runCatching {
-            val alias = device.alias
-            (alias ?: device.name)?.takeIf { it.isNotBlank() } ?: "Bluetooth Kulaklık"
-        }.getOrDefault("Bluetooth Kulaklık")
+    private fun buildBluetoothSnapshot(device: BluetoothDevice): BluetoothDeviceSnapshot? {
+        val address = runCatching { device.address }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        if (!hasBluetoothConnectPermission()) {
+            return BluetoothDeviceSnapshot(
+                address = address,
+                rawName = null,
+                bondState = BluetoothDevice.BOND_BONDED,
+                majorDeviceClass = null,
+                isActiveAudioOutput = isAnyAddressActiveAudioOutput(setOf(address))
+            )
+        }
+        val rawName = runCatching { device.alias ?: device.name }.getOrNull()
+        val bondState = runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_BONDED)
+        val btClass = runCatching { device.bluetoothClass }.getOrNull()
+        val hasAudioService = btClass != null && (
+            btClass.hasService(BluetoothClass.Service.AUDIO) ||
+                btClass.hasService(BluetoothClass.Service.RENDER)
+            )
+        return BluetoothDeviceSnapshot(
+            address = address,
+            rawName = rawName,
+            bondState = bondState,
+            majorDeviceClass = btClass?.majorDeviceClass,
+            hasAudioService = hasAudioService,
+            isActiveAudioOutput = isAnyAddressActiveAudioOutput(setOf(address))
+        )
+    }
+
+    private fun bluetoothAudioOutputs(): List<AudioDeviceInfo> {
+        val outputs = runCatching {
+            audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        }.getOrNull() ?: return emptyList()
+        return outputs.filter { it.type in BLUETOOTH_AUDIO_OUTPUT_TYPES }
+    }
+
+    private fun isAnyAddressActiveAudioOutput(addresses: Set<String>): Boolean {
+        if (addresses.isEmpty()) return false
+        return bluetoothAudioOutputs().any { info ->
+            val outAddress = info.address.orEmpty()
+            outAddress.isNotBlank() && addresses.any { it.equals(outAddress, ignoreCase = true) }
+        }
+    }
+
+    /**
+     * Servis başladığında zaten bağlı olan Bluetooth ses çıkışlarını oturuma kaydeder; böylece
+     * sonraki rutin pil yoklamaları sahte "Bağlandı" bildirimi üretmez.
+     */
+    private fun seedAlreadyConnectedBluetoothAudio() {
+        val now = SystemClock.elapsedRealtime()
+        for (info in bluetoothAudioOutputs()) {
+            val address = info.address.orEmpty()
+            if (address.isBlank()) continue
+            bluetoothSessionTracker.seedAlreadyConnectedAudioDevice(
+                address = address,
+                rawName = info.productName?.toString(),
+                nowMs = now
+            )
+        }
     }
 
     internal fun handleRingerModeChanged(intent: Intent, isSticky: Boolean) {
@@ -283,6 +451,17 @@ class HardwareTelemetryManager(
             "android.bluetooth.device.extra.BATTERY_LEVEL"
         const val ACTION_INTERNAL_RINGER_MODE_CHANGED =
             "android.media.INTERNAL_RINGER_MODE_CHANGED_ACTION"
+        const val ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED =
+            "android.bluetooth.action.LE_AUDIO_CONNECTION_STATE_CHANGED"
+        const val EXTRA_BLUETOOTH_TRANSPORT = "android.bluetooth.device.extra.TRANSPORT"
+
+        private val BLUETOOTH_AUDIO_OUTPUT_TYPES = setOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            AudioDeviceInfo.TYPE_HEARING_AID
+        )
 
         fun buildRingerModeAlert(ringerMode: Int): IslandPayload.TransientSystemAlert {
             return when (ringerMode) {

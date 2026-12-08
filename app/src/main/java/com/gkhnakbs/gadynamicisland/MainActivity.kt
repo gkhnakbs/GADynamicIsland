@@ -112,7 +112,11 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
     private val runtimePermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* İzin verilmese bile servisler güvenli geri dönüş (fallback) kullanır */ }
+    ) { grants ->
+        if (grants[Manifest.permission.READ_PHONE_STATE] == true) {
+            IslandServiceBridge.notifyPhoneStatePermissionGranted()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -120,7 +124,10 @@ class MainActivity : ComponentActivity() {
         val requiredPermissions = arrayOf(
             Manifest.permission.BLUETOOTH_CONNECT,
             Manifest.permission.ANSWER_PHONE_CALLS,
-            Manifest.permission.READ_PHONE_STATE
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.RECEIVE_SMS
         )
         val missingPermissions = requiredPermissions.filter { perm ->
             ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
@@ -167,19 +174,27 @@ fun IslandControlPanelScreen(
     val isServiceConnected by IslandServiceBridge.isServiceConnected.collectAsStateWithLifecycle()
     val isNotificationConnected by IslandServiceBridge.isNotificationListenerConnected.collectAsStateWithLifecycle()
 
-    var isServiceEnabledInSettings by remember {
-        mutableStateOf(IslandServiceBridge.isAccessibilityServiceEnabled(context))
+    var hasAccessibilityPerm by remember {
+        mutableStateOf(IslandServiceBridge.hasAccessibilityPermissionInSettings(context))
     }
-    var isNotificationEnabledInSettings by remember {
-        mutableStateOf(IslandServiceBridge.isNotificationListenerEnabled(context))
+    var hasNotificationPerm by remember {
+        mutableStateOf(IslandServiceBridge.hasNotificationListenerPermissionInSettings(context))
     }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
-                    isServiceEnabledInSettings = IslandServiceBridge.isAccessibilityServiceEnabled(context)
-                    isNotificationEnabledInSettings = IslandServiceBridge.isNotificationListenerEnabled(context)
+                    hasAccessibilityPerm = IslandServiceBridge.hasAccessibilityPermissionInSettings(context)
+                    hasNotificationPerm = IslandServiceBridge.hasNotificationListenerPermissionInSettings(context)
+                    if (hasNotificationPerm && !IslandServiceBridge.isNotificationListenerConnected.value) {
+                        IslandServiceBridge.ensureNotificationListenerReboundIfPermitted(context, force = true)
+                    }
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        IslandServiceBridge.notifyPhoneStatePermissionGranted()
+                    }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     // Uygulamadan çıkıldığında test/vitrin kartlarını temizle ki gerçek ekranın üst kısmını bloklamasın
@@ -192,15 +207,45 @@ fun IslandControlPanelScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val isServiceActive = isServiceConnected || isServiceEnabledInSettings
-    val isNotificationActive = isNotificationConnected || isNotificationEnabledInSettings
+    val accessibilityConnState = IslandServiceBridge.resolveServiceConnectionState(
+        hasPermissionInSettings = hasAccessibilityPerm,
+        isLiveConnected = isServiceConnected
+    )
+    val notificationConnState = IslandServiceBridge.resolveServiceConnectionState(
+        hasPermissionInSettings = hasNotificationPerm,
+        isLiveConnected = isNotificationConnected
+    )
+    val overallConnState = when {
+        accessibilityConnState == IslandServiceBridge.ServiceConnectionState.CONNECTED &&
+            notificationConnState == IslandServiceBridge.ServiceConnectionState.CONNECTED ->
+            IslandServiceBridge.ServiceConnectionState.CONNECTED
+        accessibilityConnState == IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED ||
+            notificationConnState == IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED ->
+            IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED
+        else -> IslandServiceBridge.ServiceConnectionState.CONNECTING
+    }
+
+    // Bildirim erişimi açık ama henüz bağlanmamışsa (güncelleme sonrası backoff) anında rebind iste
+    LaunchedEffect(hasNotificationPerm, isNotificationConnected) {
+        if (hasNotificationPerm && !isNotificationConnected) {
+            for (attempt in 0 until 4) {
+                if (IslandServiceBridge.isNotificationListenerConnected.value) break
+                IslandServiceBridge.ensureNotificationListenerReboundIfPermitted(
+                    context = context,
+                    force = attempt == 0
+                )
+                delay(2000L)
+            }
+        }
+    }
 
     var showCalibrationDrawer by remember { mutableStateOf(false) }
     var selectedBottomTab by remember { mutableIntStateOf(0) }
 
-    // Yalnızca gerçek servis bağlı değilken (önizleme modunda) varsayılan demo medya durumunu yükle
-    LaunchedEffect(isServiceActive) {
-        if (!isServiceActive && orchestrator.uiState.value is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Hidden) {
+    // Yalnızca erişilebilirlik izni hiç verilmemişken (saf önizleme modunda) demo medya durumunu yükle
+    LaunchedEffect(hasAccessibilityPerm, isServiceConnected) {
+        val isPreviewOnly = !hasAccessibilityPerm && !isServiceConnected
+        if (isPreviewOnly && orchestrator.uiState.value is com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState.Hidden) {
             orchestrator.updateMedia(
                 IslandPayload.Media(
                     id = "spec_media_init",
@@ -215,7 +260,7 @@ fun IslandControlPanelScreen(
                     accentColor = ObsidianColors.PrimaryContainer
                 )
             )
-        } else if (isServiceActive) {
+        } else if (!isPreviewOnly) {
             orchestrator.clearDemoPayloads()
         }
     }
@@ -227,7 +272,7 @@ fun IslandControlPanelScreen(
         topBar = {
             ObsidianSpecTopAppBar(
                 isCalibrationOpen = showCalibrationDrawer,
-                isServiceReady = isServiceActive && isNotificationActive,
+                serviceState = overallConnState,
                 onToggleCalibration = { showCalibrationDrawer = !showCalibrationDrawer },
                 onResetIsland = { orchestrator.clearAll() }
             )
@@ -265,8 +310,8 @@ fun IslandControlPanelScreen(
             // =====================================================================
             HeroArchitectureHeaderSection(
                 orchestrator = orchestrator,
-                isServiceActive = isServiceActive,
-                isNotificationActive = isNotificationActive,
+                accessibilityConnState = accessibilityConnState,
+                notificationConnState = notificationConnState,
                 showCalibrationDrawer = showCalibrationDrawer,
                 onToggleCalibrationDrawer = { showCalibrationDrawer = !showCalibrationDrawer },
                 onOpenAccessibilitySettings = {
@@ -277,11 +322,15 @@ fun IslandControlPanelScreen(
                     )
                 },
                 onOpenNotificationSettings = {
-                    context.startActivity(
-                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                    )
+                    if (notificationConnState == IslandServiceBridge.ServiceConnectionState.CONNECTING) {
+                        IslandServiceBridge.ensureNotificationListenerReboundIfPermitted(context, force = true)
+                    } else {
+                        context.startActivity(
+                            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }
                 }
             )
 
@@ -341,10 +390,18 @@ fun IslandControlPanelScreen(
 @Composable
 private fun ObsidianSpecTopAppBar(
     isCalibrationOpen: Boolean,
-    isServiceReady: Boolean,
+    serviceState: IslandServiceBridge.ServiceConnectionState,
     onToggleCalibration: () -> Unit,
     onResetIsland: () -> Unit
 ) {
+    val (statusColor, statusBadgeLabel) = when (serviceState) {
+        IslandServiceBridge.ServiceConnectionState.CONNECTED ->
+            ObsidianColors.PrimaryContainer to "CANLI"
+        IslandServiceBridge.ServiceConnectionState.CONNECTING ->
+            ObsidianColors.AccentAmber to "BAĞLANIYOR..."
+        IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED ->
+            ObsidianColors.TertiaryFixedDim to "İZİN GEREKLİ"
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -360,18 +417,35 @@ private fun ObsidianSpecTopAppBar(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 GlowingStatusDot(
-                    color = if (isServiceReady) ObsidianColors.PrimaryContainer else ObsidianColors.TertiaryFixedDim,
+                    color = statusColor,
                     size = 10.dp
                 )
                 Text(
                     text = "Component States",
                     color = ObsidianColors.OnSurface,
-                    style = ObsidianTypography.HeadlineSm
+                    style = ObsidianTypography.HeadlineSm,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+                Box(
+                    modifier = Modifier
+                        .clip(ObsidianRadius.ShapeCapsule)
+                        .background(statusColor.copy(alpha = 0.14f))
+                        .border(1.dp, statusColor.copy(alpha = 0.35f), ObsidianRadius.ShapeCapsule)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = statusBadgeLabel,
+                        color = statusColor,
+                        style = ObsidianTypography.LabelSmTabular,
+                        maxLines = 1
+                    )
+                }
             }
 
             Row(
@@ -460,8 +534,8 @@ private fun ObsidianSpecTopAppBar(
 @Composable
 private fun HeroArchitectureHeaderSection(
     orchestrator: IslandEventOrchestrator,
-    isServiceActive: Boolean,
-    isNotificationActive: Boolean,
+    accessibilityConnState: IslandServiceBridge.ServiceConnectionState,
+    notificationConnState: IslandServiceBridge.ServiceConnectionState,
     showCalibrationDrawer: Boolean,
     onToggleCalibrationDrawer: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -660,13 +734,15 @@ private fun HeroArchitectureHeaderSection(
 
         // Collapsible Hardware Calibration & System Permissions Drawer
         AnimatedVisibility(
-            visible = showCalibrationDrawer || !isServiceActive || !isNotificationActive,
+            visible = showCalibrationDrawer ||
+                accessibilityConnState == IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED ||
+                notificationConnState == IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED,
             enter = expandVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
             exit = shrinkVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut()
         ) {
             SystemCalibrationAndPermissionsCard(
-                isServiceActive = isServiceActive,
-                isNotificationActive = isNotificationActive,
+                accessibilityConnState = accessibilityConnState,
+                notificationConnState = notificationConnState,
                 offsetXPx = offsetXPx,
                 offsetYPx = offsetYPx,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
@@ -681,8 +757,8 @@ private fun HeroArchitectureHeaderSection(
 
 @Composable
 private fun SystemCalibrationAndPermissionsCard(
-    isServiceActive: Boolean,
-    isNotificationActive: Boolean,
+    accessibilityConnState: IslandServiceBridge.ServiceConnectionState,
+    notificationConnState: IslandServiceBridge.ServiceConnectionState,
     offsetXPx: Int,
     offsetYPx: Int,
     onOpenAccessibilitySettings: () -> Unit,
@@ -743,15 +819,23 @@ private fun SystemCalibrationAndPermissionsCard(
         ) {
             PermissionStatusChip(
                 title = "Erişilebilirlik Katmanı",
-                statusLabel = if (isServiceActive) "AKTİF • 120Hz" else "İZİN GEREKLİ",
-                isActive = isServiceActive,
+                statusLabel = when (accessibilityConnState) {
+                    IslandServiceBridge.ServiceConnectionState.CONNECTED -> "AKTİF • 120Hz"
+                    IslandServiceBridge.ServiceConnectionState.CONNECTING -> "BAĞLANIYOR..."
+                    IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED -> "İZİN GEREKLİ"
+                },
+                connectionState = accessibilityConnState,
                 onClick = onOpenAccessibilitySettings,
                 modifier = Modifier.weight(1f)
             )
             PermissionStatusChip(
                 title = "Bildirim & Medya",
-                statusLabel = if (isNotificationActive) "AKTİF • SYNC" else "İZİN GEREKLİ",
-                isActive = isNotificationActive,
+                statusLabel = when (notificationConnState) {
+                    IslandServiceBridge.ServiceConnectionState.CONNECTED -> "AKTİF • SYNC"
+                    IslandServiceBridge.ServiceConnectionState.CONNECTING -> "BAĞLANIYOR..."
+                    IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED -> "İZİN GEREKLİ"
+                },
+                connectionState = notificationConnState,
                 onClick = onOpenNotificationSettings,
                 modifier = Modifier.weight(1f)
             )
@@ -818,11 +902,15 @@ private fun SystemCalibrationAndPermissionsCard(
 private fun PermissionStatusChip(
     title: String,
     statusLabel: String,
-    isActive: Boolean,
+    connectionState: IslandServiceBridge.ServiceConnectionState,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val accent = if (isActive) ObsidianColors.PrimaryContainer else ObsidianColors.TertiaryFixedDim
+    val accent = when (connectionState) {
+        IslandServiceBridge.ServiceConnectionState.CONNECTED -> ObsidianColors.PrimaryContainer
+        IslandServiceBridge.ServiceConnectionState.CONNECTING -> ObsidianColors.AccentAmber
+        IslandServiceBridge.ServiceConnectionState.PERMISSION_REQUIRED -> ObsidianColors.TertiaryFixedDim
+    }
     Column(
         modifier = modifier
             .clip(ObsidianRadius.ShapeCard16)
@@ -2948,7 +3036,7 @@ private fun TransientAlertsSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.NOTIFICATIONS_OFF,
+                    symbol = ObsidianSymbol.VOLUME_OFF,
                     tint = ObsidianColors.TertiaryFixedDim,
                     size = 18.dp
                 )

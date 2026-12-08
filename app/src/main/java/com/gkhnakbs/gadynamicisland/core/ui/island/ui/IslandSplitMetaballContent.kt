@@ -249,6 +249,8 @@ fun IslandSplitMetaballContent(
                 }
         ) {
             // Sol Ana Kapsül Net İçeriği (172.dp sabit hedef genişlik)
+            val compactVerticalPadding = ((dropletDiameterDp - 24.dp) * 0.5f)
+                .coerceIn(2.dp, ObsidianMetrics.CompactPaddingVertical)
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
@@ -270,7 +272,7 @@ fun IslandSplitMetaballContent(
                     }
                     .padding(
                         horizontal = ObsidianMetrics.CompactPaddingHorizontal,
-                        vertical = ObsidianMetrics.CompactPaddingVertical
+                        vertical = compactVerticalPadding
                     ),
                 contentAlignment = Alignment.Center
             ) {
@@ -283,7 +285,7 @@ fun IslandSplitMetaballContent(
             }
 
             // Sağdaki İkincil Damla Net İçeriği (Faz-Atlamalı Layout + Scale/Fade Konumlandırma)
-            val secondaryIconSize = (dropletDiameterDp - 14.dp).coerceIn(22.dp, 26.dp)
+            val secondaryIconSize = (dropletDiameterDp - 12.dp).coerceIn(18.dp, 26.dp)
             Box(
                 modifier = Modifier
                     .layout { measurable, constraints ->

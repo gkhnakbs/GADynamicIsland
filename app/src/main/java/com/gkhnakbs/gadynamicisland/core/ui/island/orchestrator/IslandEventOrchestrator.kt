@@ -66,6 +66,8 @@ sealed interface IslandPayload {
         val declineIntent: PendingIntent? = null,
         val contentIntent: PendingIntent? = null,
         val speakerIntent: PendingIntent? = null,
+        val isOutgoing: Boolean = false,
+        val notificationKey: String? = null,
         override val priority: IslandPriority = IslandPriority.CRITICAL_CALL,
         override val accentColor: Color = ObsidianColors.AccentEmerald,
         override val autoExpandOnArrival: Boolean = true
@@ -398,7 +400,18 @@ class IslandEventOrchestrator(
         get() = callFlow.value
 
     fun updateNavigation(nav: IslandPayload.Navigation?) {
+        val prev = navigationFlow.value
         navigationFlow.value = nav
+        if (nav == null && prev != null) {
+            controlState.update { state ->
+                val shouldClearExpanded = state.expandedId == prev.id
+                state.copy(
+                    expandedId = if (shouldClearExpanded) null else state.expandedId,
+                    requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
+                    dismissedIds = state.dismissedIds - prev.id
+                )
+            }
+        }
     }
 
     fun updateTimer(timer: IslandPayload.Timer?) {
@@ -526,28 +539,60 @@ class IslandEventOrchestrator(
         }
     }
 
-    private fun isDemoPayloadId(id: String): Boolean {
-        return id.startsWith("spec_") || id.startsWith("state0")
+    internal fun isDemoPayloadId(id: String): Boolean {
+        val normalized = id.removePrefix("MIN_")
+        return normalized.startsWith("spec_") ||
+            normalized.startsWith("state0") ||
+            normalized.startsWith("chat_reply_") ||
+            normalized.startsWith("ocr_extract_") ||
+            normalized.startsWith("screenshot_share_") ||
+            normalized.startsWith("meet_join_") ||
+            normalized.startsWith("buds_alert_") ||
+            normalized.startsWith("ringer_alert_") ||
+            normalized.startsWith("nfc_alert_")
     }
 
     /**
      * MainActivity arka plana geçtiğinde (ON_STOP) yalnızca vitrin/simülasyon kartlarına ait
-     * sahte (demo) durumları temizler; gerçek Spotify/Bildirim/Fener durumlarına dokunmaz.
+     * sahte (demo) durumları temizler; gerçek çağrı (`MIN_cellular_call_*`), medya, OTP,
+     * donanım ve bildirim durumlarına dokunmaz.
      */
     fun clearDemoPayloads() {
-        watchdogJob?.cancel()
         if (callFlow.value?.let { isDemoPayloadId(it.id) } == true) callFlow.value = null
-        if (transientFlow.value?.let { isDemoPayloadId(it.id) } == true) transientFlow.value = null
+        if (transientFlow.value?.let { isDemoPayloadId(it.id) } == true) {
+            transientJob?.cancel()
+            transientFlow.value = null
+        }
         if (navigationFlow.value?.let { isDemoPayloadId(it.id) } == true) navigationFlow.value = null
         if (timerFlow.value?.let { isDemoPayloadId(it.id) } == true) timerFlow.value = null
         if (deliveryFlow.value?.let { isDemoPayloadId(it.id) } == true) deliveryFlow.value = null
         if (mediaFlow.value?.let { isDemoPayloadId(it.id) } == true) mediaFlow.value = null
         if (shelfFlow.value?.let { isDemoPayloadId(it.id) } == true) shelfFlow.value = null
-        controlState.update {
-            it.copy(
-                expandedId = null,
-                requiresKeyboardFocus = false
+        controlState.update { state ->
+            val currentExpandedId = state.expandedId
+            val shouldClearExpanded = currentExpandedId != null && isDemoPayloadId(currentExpandedId)
+            if (shouldClearExpanded) {
+                watchdogJob?.cancel()
+            }
+            state.copy(
+                expandedId = if (shouldClearExpanded) null else state.expandedId,
+                requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
+                dismissedIds = state.dismissedIds.filterNot(::isDemoPayloadId).toSet()
             )
+        }
+    }
+
+    /**
+     * Erişilebilirlik penceresi bağlanmadan hemen önce düşen gerçek bir geçici uyarı (OTP, şarj vb.)
+     * varsa, kullanıcı görmeden süresinin dolmaması için geri sayımı pencere bağlandığında tazeler.
+     */
+    fun refreshActiveTransientTimerOnRendererAttach() {
+        val activeAlert = transientFlow.value ?: return
+        if (controlState.value.expandedId == activeAlert.id) return
+        transientJob?.cancel()
+        transientJob = scope.launch {
+            delay(activeAlert.durationMillis)
+            transientFlow.compareAndSet(activeAlert, null)
         }
     }
 

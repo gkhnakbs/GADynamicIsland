@@ -70,7 +70,9 @@ enum class ObsidianSymbol {
     NOTIFICATION_IMPORTANT,
     LAYERS,
     SPEED,
-    VOLUME_UP
+    VOLUME_UP,
+    VOLUME_OFF,
+    VIBRATION
 }
 
 /**
@@ -393,6 +395,38 @@ private fun buildSymbolPaths(
             primary.close()
         }
 
+        ObsidianSymbol.VOLUME_OFF -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            // Sol-alt hoparlör gövdesi (diyagonal kesim çizgisi y = x boyunca kesilmiş)
+            primary.moveTo(3.0f * sx, 9.0f * sy)
+            primary.lineTo(8.2f * sx, 9.0f * sy)
+            primary.lineTo(12.0f * sx, 12.8f * sy)
+            primary.lineTo(12.0f * sx, 20.0f * sy)
+            primary.lineTo(7.0f * sx, 15.0f * sy)
+            primary.lineTo(3.0f * sx, 15.0f * sy)
+            primary.close()
+
+            // Sağ-üst hoparlör konisi ucu (diyagonal çizginin üstünde net siyah boşlukla ayrılmış)
+            secondary.moveTo(9.8f * sx, 6.2f * sy)
+            secondary.lineTo(12.0f * sx, 4.0f * sy)
+            secondary.lineTo(12.0f * sx, 8.4f * sy)
+            secondary.close()
+        }
+
+        ObsidianSymbol.NOTIFICATIONS_OFF -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            // Bağlı çan gövdesi (üst kubbe + yan duvarlar + alt etek)
+            primary.moveTo(6.0f * sx, 16.5f * sy)
+            primary.lineTo(6.0f * sx, 10.5f * sy)
+            primary.cubicTo(6.0f * sx, 7.0f * sy, 8.6f * sx, 4.5f * sy, 12.0f * sx, 4.5f * sy)
+            primary.cubicTo(15.4f * sx, 4.5f * sy, 18.0f * sx, 7.0f * sy, 18.0f * sx, 10.5f * sy)
+            primary.lineTo(18.0f * sx, 16.5f * sy)
+            primary.moveTo(4.5f * sx, 16.5f * sy)
+            primary.lineTo(19.5f * sx, 16.5f * sy)
+        }
+
         else -> Unit
     }
 }
@@ -677,17 +711,25 @@ private fun DrawScope.drawCachedSymbol(
         }
 
         ObsidianSymbol.NOTIFICATIONS_OFF -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            drawPath(path = primary, color = tint, style = stroke)
             drawArc(
                 color = tint,
-                startAngle = 180f,
+                startAngle = 0f,
                 sweepAngle = 180f,
                 useCenter = false,
-                topLeft = Offset(w * 0.26f, h * 0.22f),
-                size = Size(w * 0.48f, h * 0.50f),
+                topLeft = Offset(10.0f * sx, 16.5f * sy),
+                size = Size(4.0f * sx, 3.6f * sy),
                 style = stroke
             )
-            drawLine(tint, Offset(w * 0.22f, h * 0.66f), Offset(w * 0.78f, h * 0.66f), strokePx, StrokeCap.Round)
-            drawLine(tint, Offset(w * 0.20f, h * 0.20f), Offset(w * 0.80f, h * 0.80f), strokePx, StrokeCap.Round)
+            drawLine(
+                color = tint,
+                start = Offset(4.0f * sx, 4.0f * sy),
+                end = Offset(20.0f * sx, 20.0f * sy),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
         }
 
         ObsidianSymbol.CONTACTLESS -> {
@@ -751,6 +793,89 @@ private fun DrawScope.drawCachedSymbol(
                 topLeft = Offset(w * 0.14f, h * 0.17f),
                 size = Size(w * 0.66f, h * 0.66f),
                 style = stroke
+            )
+        }
+
+        ObsidianSymbol.VOLUME_OFF -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            drawPath(path = primary, color = tint)
+            drawPath(path = secondary, color = tint)
+            // Üst-sağ kesilmemiş ses dalgası yayları (diyagonal çizgiyle çakışmadan ayrık durur)
+            drawArc(
+                color = tint,
+                startAngle = -48f,
+                sweepAngle = 40f,
+                useCenter = false,
+                topLeft = Offset(w * 0.28f, h * 0.31f),
+                size = Size(w * 0.38f, h * 0.38f),
+                style = stroke
+            )
+            drawArc(
+                color = tint,
+                startAngle = -50f,
+                sweepAngle = 62f,
+                useCenter = false,
+                topLeft = Offset(w * 0.14f, h * 0.17f),
+                size = Size(w * 0.66f, h * 0.66f),
+                style = stroke
+            )
+            // Diyagonal sessize alma çizgisi
+            drawLine(
+                color = tint,
+                start = Offset(3.5f * sx, 3.5f * sy),
+                end = Offset(20.5f * sx, 20.5f * sy),
+                strokeWidth = strokePx * 0.95f,
+                cap = StrokeCap.Round
+            )
+        }
+
+        ObsidianSymbol.VIBRATION -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            val vibStrokePx = (strokePx * 0.82f).coerceAtLeast(1.3f)
+            val phoneStroke = Stroke(
+                width = vibStrokePx,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+            // Merkez dikey akıllı telefon gövdesi
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(7.5f * sx, 4.2f * sy),
+                size = Size(9.0f * sx, 15.6f * sy),
+                cornerRadius = CornerRadius(2.0f * sx, 2.0f * sy),
+                style = phoneStroke
+            )
+            // Sol iç ve dış titreşim dalga çizgileri
+            drawLine(
+                color = tint,
+                start = Offset(4.1f * sx, 7.2f * sy),
+                end = Offset(4.1f * sx, 16.8f * sy),
+                strokeWidth = vibStrokePx,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = tint,
+                start = Offset(1.0f * sx, 9.6f * sy),
+                end = Offset(1.0f * sx, 14.4f * sy),
+                strokeWidth = vibStrokePx,
+                cap = StrokeCap.Round
+            )
+            // Sağ iç ve dış titreşim dalga çizgileri
+            drawLine(
+                color = tint,
+                start = Offset(19.9f * sx, 7.2f * sy),
+                end = Offset(19.9f * sx, 16.8f * sy),
+                strokeWidth = vibStrokePx,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = tint,
+                start = Offset(23.0f * sx, 9.6f * sy),
+                end = Offset(23.0f * sx, 14.4f * sy),
+                strokeWidth = vibStrokePx,
+                cap = StrokeCap.Round
             )
         }
     }

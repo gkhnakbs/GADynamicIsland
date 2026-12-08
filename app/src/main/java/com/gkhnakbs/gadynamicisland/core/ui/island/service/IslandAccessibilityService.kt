@@ -7,27 +7,50 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.os.PowerManager
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.AbstractComposeView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.gkhnakbs.gadynamicisland.R
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandWindowController
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.OverlayLifecycleOwner
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.HardwareTelemetryManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
 import com.gkhnakbs.gadynamicisland.core.ui.island.shelf.ShelfStorageManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.DynamicIslandHost
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandCompactContent
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.ObsidianSymbol
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.ObsidianSymbolGlyph
 import com.gkhnakbs.gadynamicisland.ui.theme.GADynamicIslandTheme
+import com.gkhnakbs.gadynamicisland.ui.theme.GeistFontFamily
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -94,10 +117,38 @@ class IslandAccessibilityService : AccessibilityService() {
         }
         IslandServiceBridge.bindShelfControlActions(shelfStorageManager)
         IslandServiceBridge.bindTorchControlActions(hardwareTelemetryManager.torchController)
+        IslandServiceBridge.bindTelephonyControlActions(hardwareTelemetryManager)
 
         // İlk açılışta yatay ekran kontrolü
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         orchestrator.setSystemForceHidden(isLandscape)
+
+        // Bildirim erişimi açıksa güncelleme/yeniden başlatma sonrası backoff beklemeden hemen bağla
+        IslandServiceBridge.ensureNotificationListenerReboundIfPermitted(
+            context = applicationContext,
+            force = true
+        )
+
+        // Geist font dosyalarını arka planda önceden belleğe al
+        serviceScope.launch(Dispatchers.IO) {
+            val fontIds = intArrayOf(
+                R.font.geist_light,
+                R.font.geist_regular,
+                R.font.geist_medium,
+                R.font.geist_semibold,
+                R.font.geist_bold,
+                R.font.geist_extrabold
+            )
+            for (fontId in fontIds) {
+                runCatching { ResourcesCompat.getFont(this@IslandAccessibilityService, fontId) }
+            }
+        }
+
+        val isWarmupActiveState = mutableStateOf(
+            powerManager?.isInteractive != false &&
+                !isLandscape &&
+                orchestrator.uiState.value is IslandUiState.Hidden
+        )
 
         composeView = IslandOverlayComposeView(
             context = this@IslandAccessibilityService,
@@ -121,15 +172,41 @@ class IslandAccessibilityService : AccessibilityService() {
             setContent {
                 GADynamicIslandTheme {
                     val cutoutGeometry by windowController.cutoutGeometryFlow.collectAsStateWithLifecycle()
+                    val uiState by orchestrator.uiState.collectAsStateWithLifecycle()
+                    val isWarmupActive = isWarmupActiveState.value
+
+                    LaunchedEffect(uiState) {
+                        if (uiState !is IslandUiState.Hidden && isWarmupActiveState.value) {
+                            isWarmupActiveState.value = false
+                        }
+                    }
+
                     DynamicIslandHost(
                         orchestrator = orchestrator,
                         cutoutDeadZoneWidth = cutoutGeometry.widthDp.dp
                     )
+
+                    if (isWarmupActive && uiState is IslandUiState.Hidden) {
+                        IslandColdStartWarmupPrimer(
+                            cutoutDeadZoneWidth = cutoutGeometry.widthDp.dp,
+                            onWarmupFinished = {
+                                isWarmupActiveState.value = false
+                                windowController.completeInvisibleWarmupPass(
+                                    composeView = composeView,
+                                    lifecycleOwner = lifecycleOwner
+                                )
+                            }
+                        )
+                    }
                 }
             }
         }
 
         windowController.attachView(composeView)
+        if (isWarmupActiveState.value) {
+            windowController.beginInvisibleWarmupPass(composeView, lifecycleOwner)
+        }
+        orchestrator.refreshActiveTransientTimerOnRendererAttach()
         observeWindowProfileChanges()
         observeCalibrationOffsets()
         registerScreenPowerReceiver()
@@ -215,6 +292,7 @@ class IslandAccessibilityService : AccessibilityService() {
         IslandServiceBridge.setServiceConnected(false)
         IslandServiceBridge.bindShelfControlActions(null)
         IslandServiceBridge.bindTorchControlActions(null)
+        IslandServiceBridge.bindTelephonyControlActions(null)
         super.onDestroy()
         runCatching { unregisterReceiver(screenPowerReceiver) }
         if (::hardwareTelemetryManager.isInitialized) {
@@ -306,5 +384,72 @@ private class IslandOverlayComposeView(
             }
         }
         return super.dispatchTouchEvent(ev)
+    }
+}
+
+private val WARMUP_PLACEHOLDER_PAYLOAD = IslandPayload.Media(
+    id = "warmup_placeholder",
+    trackTitle = "",
+    artistName = "",
+    isPlaying = false
+)
+
+/**
+ * İlk servis bağlantısında 2 VSYNC karesi boyunca görünmez (alpha = 0f, 1x1 px) kalarak
+ * Geist font ailesini, kompakt kapsül Compose ağacını ve GPU RenderEffect katmanını önceden ısıtır.
+ */
+@Composable
+private fun IslandColdStartWarmupPrimer(
+    cutoutDeadZoneWidth: Dp,
+    onWarmupFinished: () -> Unit
+) {
+    val density = LocalDensity.current
+    val fontFamilyResolver = LocalFontFamilyResolver.current
+
+    remember(fontFamilyResolver) {
+        runCatching {
+            fontFamilyResolver.resolve(GeistFontFamily, FontWeight.Normal)
+            fontFamilyResolver.resolve(GeistFontFamily, FontWeight.Medium)
+            fontFamilyResolver.resolve(GeistFontFamily, FontWeight.SemiBold)
+            fontFamilyResolver.resolve(GeistFontFamily, FontWeight.Bold)
+        }
+    }
+
+    remember(density) {
+        runCatching {
+            val blurPx = with(density) { 8.5.dp.toPx() }
+            val blur = RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.DECAL)
+            val matrix = ColorMatrix(
+                floatArrayOf(
+                    1f, 0f, 0f, 0f, 0f,
+                    0f, 1f, 0f, 0f, 0f,
+                    0f, 0f, 1f, 0f, 0f,
+                    0f, 0f, 0f, 18f, -7f * 255f
+                )
+            )
+            RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(matrix), blur)
+        }.getOrNull()
+    }
+
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        withFrameNanos { }
+        onWarmupFinished()
+    }
+
+    Box(
+        modifier = Modifier
+            .requiredSize(width = 172.dp, height = 36.dp)
+            .graphicsLayer { alpha = 0f }
+    ) {
+        IslandCompactContent(
+            payload = WARMUP_PLACEHOLDER_PAYLOAD,
+            cutoutDeadZoneWidth = cutoutDeadZoneWidth
+        )
+        ObsidianSymbolGlyph(
+            symbol = ObsidianSymbol.VERIFIED_USER,
+            tint = ObsidianColors.PrimaryContainer,
+            size = 14.dp
+        )
     }
 }
