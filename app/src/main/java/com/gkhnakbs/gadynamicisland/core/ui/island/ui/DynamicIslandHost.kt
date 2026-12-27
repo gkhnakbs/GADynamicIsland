@@ -1699,15 +1699,20 @@ fun DynamicIslandHost(
                                 snapBackDrag()
                             } else if (!longPressTriggered && !downConsumedByChild && wasCleanUp) {
                                 // Clean tap (confirmed iOS mapping: Tap -> open source app)
+                                val locked = orchestrator.isKeyguardLocked
                                 when (liveStateAtRelease) {
                                     IslandUiState.Idle, IslandUiState.Hidden -> Unit
                                     is IslandUiState.Compact -> {
-                                        val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
-                                            context = currentContext,
-                                            payload = liveStateAtRelease.payload
-                                        )
-                                        if (!opened) {
-                                            IslandServiceBridge.maybeShowOneTimeLongPressHint(currentContext)
+                                        if (locked && liveStateAtRelease.payload !is IslandPayload.IncomingCall) {
+                                            // Avoid launching background apps behind Keyguard
+                                        } else {
+                                            val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
+                                                context = currentContext,
+                                                payload = liveStateAtRelease.payload
+                                            )
+                                            if (!opened && !locked) {
+                                                IslandServiceBridge.maybeShowOneTimeLongPressHint(currentContext)
+                                            }
                                         }
                                     }
                                     is IslandUiState.Split -> {
@@ -1716,21 +1721,29 @@ fun DynamicIslandHost(
                                         } else {
                                             liveStateAtRelease.primary
                                         }
-                                        val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
-                                            context = currentContext,
-                                            payload = target
-                                        )
-                                        if (!opened) {
-                                            IslandServiceBridge.maybeShowOneTimeLongPressHint(currentContext)
+                                        if (locked && target !is IslandPayload.IncomingCall) {
+                                            // Avoid launching background apps behind Keyguard
+                                        } else {
+                                            val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
+                                                context = currentContext,
+                                                payload = target
+                                            )
+                                            if (!opened && !locked) {
+                                                IslandServiceBridge.maybeShowOneTimeLongPressHint(currentContext)
+                                            }
                                         }
                                     }
                                     is IslandUiState.Expanded -> {
-                                        val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
-                                            context = currentContext,
-                                            payload = liveStateAtRelease.payload
-                                        )
-                                        if (!opened && liveStateAtRelease.payload is IslandPayload.TransientSystemAlert) {
-                                            orchestrator.collapseToCompact()
+                                        if (locked && liveStateAtRelease.payload !is IslandPayload.IncomingCall) {
+                                            // Avoid launching background apps behind Keyguard
+                                        } else {
+                                            val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
+                                                context = currentContext,
+                                                payload = liveStateAtRelease.payload
+                                            )
+                                            if (!opened && liveStateAtRelease.payload is IslandPayload.TransientSystemAlert) {
+                                                orchestrator.collapseToCompact()
+                                            }
                                         }
                                     }
                                 }

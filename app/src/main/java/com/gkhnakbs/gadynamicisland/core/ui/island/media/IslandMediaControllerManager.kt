@@ -55,6 +55,7 @@ class IslandMediaControllerManager(
 
     private val registeredCallbacks = HashMap<MediaController, MediaController.Callback>()
     private val favoritedTrackKeys = HashSet<String>()
+    private var activeControllers: List<MediaController> = emptyList()
     private var primaryController: MediaController? = null
     private var activePlayingSessionToken: MediaSession.Token? = null
     private var pauseAutoDismissJob: Job? = null
@@ -110,6 +111,7 @@ class IslandMediaControllerManager(
             mediaSessionManager?.removeOnActiveSessionsChangedListener(activeSessionsListener)
         }
         clearControllerCallbacks()
+        activeControllers = emptyList()
         primaryController = null
         activePlayingSessionToken = null
     }
@@ -320,23 +322,25 @@ class IslandMediaControllerManager(
 
     private fun onSessionsUpdated(controllers: List<MediaController>) {
         clearControllerCallbacks()
+        activeControllers = controllers
 
         for (controller in controllers) {
             val callback = object : MediaController.Callback() {
                 override fun onPlaybackStateChanged(state: PlaybackState?) {
-                    arbitrateAndPublish(controllers)
+                    arbitrateAndPublish(activeControllers)
                 }
 
                 override fun onMetadataChanged(metadata: MediaMetadata?) {
-                    arbitrateAndPublish(controllers)
+                    arbitrateAndPublish(activeControllers)
                 }
 
                 override fun onAudioInfoChanged(info: MediaController.PlaybackInfo) {
-                    arbitrateAndPublish(controllers)
+                    arbitrateAndPublish(activeControllers)
                 }
 
                 override fun onSessionDestroyed() {
-                    arbitrateAndPublish(controllers.filter { it != controller })
+                    activeControllers = activeControllers.filter { it != controller }
+                    arbitrateAndPublish(activeControllers)
                 }
             }
             runCatching {
@@ -345,7 +349,7 @@ class IslandMediaControllerManager(
             }
         }
 
-        arbitrateAndPublish(controllers)
+        arbitrateAndPublish(activeControllers)
     }
 
     private fun refreshAudioRouteOrSession() {
@@ -485,7 +489,9 @@ class IslandMediaControllerManager(
                 playbackSpeed = anchor.playbackSpeed,
                 accentColor = paletteEntry?.oledAccentColor ?: DEFAULT_MEDIA_ACCENT
             )
-            orchestrator.updateMedia(payload)
+            if (!isEffectivelySameMediaPayload(orchestrator.currentMedia, payload)) {
+                orchestrator.updateMedia(payload)
+            }
         }
     }
 
@@ -617,7 +623,39 @@ class IslandMediaControllerManager(
 
     companion object {
         const val PAUSE_AUTO_DISMISS_TIMEOUT_MS = 45_000L
+        const val MEDIA_POSITION_DEDUP_TOLERANCE_MS = 500L
         private val DEFAULT_MEDIA_ACCENT = Color(0xFFFF2D55)
+
+        internal fun isEffectivelySameMediaPayload(
+            prev: IslandPayload.Media?,
+            next: IslandPayload.Media
+        ): Boolean {
+            if (prev == null) return false
+            if (prev.id != next.id ||
+                prev.trackTitle != next.trackTitle ||
+                prev.artistName != next.artistName ||
+                prev.albumArt != next.albumArt ||
+                prev.isPlaying != next.isPlaying ||
+                prev.isFavorite != next.isFavorite ||
+                prev.packageName != next.packageName ||
+                prev.audioOutputName != next.audioOutputName ||
+                prev.audioRoute != next.audioRoute ||
+                prev.durationMs != next.durationMs ||
+                prev.playbackSpeed != next.playbackSpeed ||
+                prev.accentColor != next.accentColor
+            ) {
+                return false
+            }
+            val prevAnchor = MediaTimelineAnchor(
+                anchorPositionMs = prev.anchorPositionMs,
+                anchorElapsedRealtimeMs = prev.timelineAnchorRealtimeMs,
+                durationMs = prev.durationMs,
+                playbackSpeed = prev.playbackSpeed,
+                isPlaying = prev.isPlaying
+            )
+            val prevProjectedMs = prevAnchor.computeCurrentPositionMs(next.timelineAnchorRealtimeMs)
+            return kotlin.math.abs(prevProjectedMs - next.anchorPositionMs) <= MEDIA_POSITION_DEDUP_TOLERANCE_MS
+        }
 
         private val DEFAULT_MEDIA_ATTRIBUTES: AudioAttributes by lazy(LazyThreadSafetyMode.NONE) {
             AudioAttributes.Builder()

@@ -239,12 +239,22 @@ class IslandEventOrchestrator(
         val dismissedIds: Set<String> = emptySet(),
         val dismissedOrder: List<String> = emptyList(),
         val boundsHoldTick: Long = 0L,
-        val forceHiddenBySystem: Boolean = false, // Yatay ekran (Landscape)
+        val forceHiddenBySystem: Boolean = false, // Yatay ekran (Landscape) / ters portre
         val forceHiddenByFullscreen: Boolean = false, // Tam ekran video / immersive mod
+        val forceHiddenByShade: Boolean = false, // Bildirim çekmecesi açık
+        val isKeyguardLocked: Boolean = false, // Kilit ekranı aktif
+        val isImeVisible: Boolean = false, // Ekran klavyesi (IME) açık
+        val companionExpandedOverPreemptor: Boolean = false, // Ongoing call/transient üzerinde açık companion
         val showIdlePill: Boolean = false
     )
 
     private val controlState = MutableStateFlow(ControlState(showIdlePill = initialShowIdlePill))
+    val isKeyguardLocked: Boolean
+        get() = controlState.value.isKeyguardLocked
+    val isNotificationShadeExpanded: Boolean
+        get() = controlState.value.forceHiddenByShade
+    val isImeVisible: Boolean
+        get() = controlState.value.isImeVisible
     private val stateCombineScope = CoroutineScope(scope.coroutineContext + Dispatchers.Unconfined)
     private val _windowBoundsProfile = MutableStateFlow(
         if (initialShowIdlePill) WindowBoundsProfile.IDLE_PILL else WindowBoundsProfile.ZERO_HIDDEN
@@ -341,7 +351,10 @@ class IslandEventOrchestrator(
         val liveIds = listOfNotNull(call?.id, transient?.id, nav?.id, timer?.id, delivery?.id, media?.id, shelf?.id).toSet()
         _canRestoreDismissed.value = ctrl.dismissedOrder.any { it in liveIds }
 
-        if (ctrl.forceHiddenBySystem || ctrl.forceHiddenByFullscreen) {
+        val isRingingCall = call != null && !call.isOngoing && call.id !in ctrl.dismissedIds
+
+        // 0a. Yatay / ters portre: her şey (çalan arama dahil) gizlenir
+        if (ctrl.forceHiddenBySystem) {
             shrinkBoundsDelayJob?.cancel()
             heldProfileFloor = null
             lastIntrinsicProfile = WindowBoundsProfile.ZERO_HIDDEN
@@ -349,29 +362,79 @@ class IslandEventOrchestrator(
             return@combine IslandUiState.Hidden
         }
 
-        // 1. Kritik Arama Kontrolü
-        if (call != null && call.id !in ctrl.dismissedIds) {
-            val minimized = ctrl.expandedId == "MIN_${call.id}"
-            return@combine if (!minimized && (call.autoExpandOnArrival || ctrl.expandedId == call.id)) {
+        // 0b. Tam ekran veya bildirim çekmecesi: çalan arama dışındakiler gizlenir
+        if ((ctrl.forceHiddenByFullscreen || ctrl.forceHiddenByShade) && !isRingingCall) {
+            shrinkBoundsDelayJob?.cancel()
+            heldProfileFloor = null
+            lastIntrinsicProfile = WindowBoundsProfile.ZERO_HIDDEN
+            _windowBoundsProfile.value = WindowBoundsProfile.ZERO_HIDDEN
+            return@combine IslandUiState.Hidden
+        }
+
+        // 0c. Kilit ekranı gizlilik filtresi
+        val effectiveCall = call?.takeIf { !ctrl.isKeyguardLocked || IslandSystemStatePolicy.isAllowedOnLockScreen(it) }
+        val effectiveTransient = transient?.takeIf { !ctrl.isKeyguardLocked || IslandSystemStatePolicy.isAllowedOnLockScreen(it) }
+        val effectiveActiveList = if (ctrl.isKeyguardLocked) {
+            activeList.filter { IslandSystemStatePolicy.isAllowedOnLockScreen(it) }
+        } else {
+            activeList
+        }
+
+        // 1. Çalan (Ringing) Kritik Arama: her zaman 1. öncelik
+        if (effectiveCall != null && !effectiveCall.isOngoing && effectiveCall.id !in ctrl.dismissedIds) {
+            val minimized = ctrl.expandedId == "MIN_${effectiveCall.id}"
+            return@combine if (!minimized && (effectiveCall.autoExpandOnArrival || ctrl.expandedId == effectiveCall.id)) {
                 val bounds = resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CALL_PILL)
-                val companion = if (call.isOngoing) activeList.firstOrNull { it.id != call.id } else null
                 IslandUiState.Expanded(
-                    payload = call,
+                    payload = effectiveCall,
+                    requiresKeyboardFocus = ctrl.requiresKeyboardFocus,
+                    windowProfile = bounds,
+                    companionPayload = null
+                )
+            } else {
+                val bounds = resolveEffectiveBounds(compactBoundsProfileFor(effectiveCall))
+                IslandUiState.Compact(effectiveCall, windowProfile = bounds)
+            }
+        }
+
+        // 1.5. Ongoing Call / Transient Alert üzerinden açıkça seçilmiş ("Geç") companion kartı
+        if (ctrl.companionExpandedOverPreemptor && ctrl.expandedId != null) {
+            effectiveActiveList.find { it.id == ctrl.expandedId }?.let { target ->
+                resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
+                val companion = effectiveCall?.takeIf { it.id !in ctrl.dismissedIds }
+                    ?: effectiveTransient?.takeIf { it.id !in ctrl.dismissedIds }
+                    ?: effectiveActiveList.firstOrNull { it.id != target.id }
+                return@combine IslandUiState.Expanded(
+                    payload = target,
+                    requiresKeyboardFocus = ctrl.requiresKeyboardFocus,
+                    companionPayload = companion
+                )
+            }
+        }
+
+        // 2. Devam Eden (Ongoing) Arama
+        if (effectiveCall != null && effectiveCall.id !in ctrl.dismissedIds) {
+            val minimized = ctrl.expandedId == "MIN_${effectiveCall.id}"
+            return@combine if (!minimized && (effectiveCall.autoExpandOnArrival || ctrl.expandedId == effectiveCall.id)) {
+                val bounds = resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CALL_PILL)
+                val companion = effectiveActiveList.firstOrNull { it.id != effectiveCall.id }
+                IslandUiState.Expanded(
+                    payload = effectiveCall,
                     requiresKeyboardFocus = ctrl.requiresKeyboardFocus,
                     windowProfile = bounds,
                     companionPayload = companion
                 )
             } else {
-                val bounds = resolveEffectiveBounds(compactBoundsProfileFor(call))
-                IslandUiState.Compact(call, windowProfile = bounds)
+                val bounds = resolveEffectiveBounds(compactBoundsProfileFor(effectiveCall))
+                IslandUiState.Compact(effectiveCall, windowProfile = bounds)
             }
         }
 
-        // 2. Geçici Sistem Uyarısı (3.5 sn Preemption)
-        if (transient != null && transient.id !in ctrl.dismissedIds) {
-            return@combine if (ctrl.expandedId == transient.id) {
+        // 3. Geçici Sistem Uyarısı (3.5 sn Preemption)
+        if (effectiveTransient != null && effectiveTransient.id !in ctrl.dismissedIds) {
+            return@combine if (ctrl.expandedId == effectiveTransient.id) {
                 val expandedProfile = if (
-                    transient.id.startsWith(IslandPayload.TransientSystemAlert.CHARGING_ALERT_ID_PREFIX)
+                    effectiveTransient.id.startsWith(IslandPayload.TransientSystemAlert.CHARGING_ALERT_ID_PREFIX)
                 ) {
                     WindowBoundsProfile.EXPANDED_CHARGE_CARD
                 } else {
@@ -379,25 +442,26 @@ class IslandEventOrchestrator(
                 }
                 val bounds = resolveEffectiveBounds(expandedProfile)
                 IslandUiState.Expanded(
-                    payload = transient,
+                    payload = effectiveTransient,
                     requiresKeyboardFocus = ctrl.requiresKeyboardFocus,
                     windowProfile = bounds,
-                    companionPayload = activeList.firstOrNull { it.id != transient.id }
+                    companionPayload = effectiveActiveList.firstOrNull { it.id != effectiveTransient.id }
                 )
             } else {
-                val bounds = resolveEffectiveBounds(compactBoundsProfileFor(transient))
-                IslandUiState.Compact(transient, isTransient = true, windowProfile = bounds)
+                val bounds = resolveEffectiveBounds(compactBoundsProfileFor(effectiveTransient))
+                IslandUiState.Compact(effectiveTransient, isTransient = true, windowProfile = bounds)
             }
         }
 
-        // 3. Global Sürükle-Bırak (Notch Shelf Drag IN algılandığında otomatik genişleme)
-        if (shelf != null && shelf.isDragOverActive) {
+        // 4. Global Sürükle-Bırak (Notch Shelf Drag IN algılandığında otomatik genişleme)
+        val dragShelf = shelf?.takeIf { it.isDragOverActive && !ctrl.isKeyguardLocked }
+        if (dragShelf != null) {
             resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
-            return@combine IslandUiState.Expanded(shelf, requiresKeyboardFocus = false)
+            return@combine IslandUiState.Expanded(dragShelf, requiresKeyboardFocus = false)
         }
 
-        if (activeList.isEmpty()) {
-            return@combine if (ctrl.showIdlePill) {
+        if (effectiveActiveList.isEmpty()) {
+            return@combine if (ctrl.showIdlePill && !ctrl.isKeyguardLocked) {
                 resolveEffectiveBounds(WindowBoundsProfile.IDLE_PILL)
                 IslandUiState.Idle
             } else {
@@ -408,10 +472,10 @@ class IslandEventOrchestrator(
 
         // 5. Kullanıcı Tarafından Genişletilmiş (Expanded) Görev Varsa
         if (ctrl.expandedId != null) {
-            activeList.find { it.id == ctrl.expandedId }?.let { target ->
+            effectiveActiveList.find { it.id == ctrl.expandedId }?.let { target ->
                 resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
-                val companion = if (activeList.size >= 2) {
-                    activeList.firstOrNull { it.id != target.id }
+                val companion = if (effectiveActiveList.size >= 2) {
+                    effectiveActiveList.firstOrNull { it.id != target.id }
                 } else {
                     null
                 }
@@ -424,18 +488,18 @@ class IslandEventOrchestrator(
         }
 
         // 6. İki veya Daha Fazla Görev Varsa -> SPLIT METABALL
-        if (activeList.size >= 2) {
+        if (effectiveActiveList.size >= 2) {
             val (primary, secondary) = if (ctrl.isSplitSwapped) {
-                activeList[1] to activeList[0]
+                effectiveActiveList[1] to effectiveActiveList[0]
             } else {
-                activeList[0] to activeList[1]
+                effectiveActiveList[0] to effectiveActiveList[1]
             }
             val bounds = resolveEffectiveBounds(WindowBoundsProfile.SPLIT_METABALL)
             return@combine IslandUiState.Split(primary, secondary, bounds)
         }
 
         // 7. Tek Aktif Görev -> COMPACT PILL
-        val singlePayload = activeList.first()
+        val singlePayload = effectiveActiveList.first()
         val bounds = resolveEffectiveBounds(compactBoundsProfileFor(singlePayload))
         IslandUiState.Compact(singlePayload, windowProfile = bounds)
     }
@@ -454,6 +518,7 @@ class IslandEventOrchestrator(
                 state.copy(
                     expandedId = if (shouldClearExpanded) null else state.expandedId,
                     requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
+                    companionExpandedOverPreemptor = if (shouldClearExpanded) false else state.companionExpandedOverPreemptor,
                     dismissedIds = nextDismissedIds,
                     dismissedOrder = nextDismissedOrder
                 )
@@ -475,15 +540,18 @@ class IslandEventOrchestrator(
                         (returningToOngoingCall && state.expandedId != null)
                     state.copy(
                         expandedId = if (clearExpanded) null else state.expandedId,
-                        requiresKeyboardFocus = if (clearExpanded) false else state.requiresKeyboardFocus
+                        requiresKeyboardFocus = if (clearExpanded) false else state.requiresKeyboardFocus,
+                        companionExpandedOverPreemptor = if (clearExpanded) false else state.companionExpandedOverPreemptor
                     )
                 }
             }
             if (!call.isOngoing && call.autoExpandOnArrival && (prev == null || prev.id != call.id)) {
-                // Yeni gelen (henüz yanıtlanmamış) aramalarda önceki çağrıdan kalan MIN_ veya dismissed durumunu sıfırla
+                // Yeni gelen (henüz yanıtlanmamış) aramalarda önceki karttan kalan expanded/MIN_/dismissed durumunu sıfırla
                 controlState.update { state ->
                     state.copy(
-                        expandedId = if (state.expandedId == "MIN_${call.id}") null else state.expandedId,
+                        expandedId = null,
+                        requiresKeyboardFocus = false,
+                        companionExpandedOverPreemptor = false,
                         dismissedIds = state.dismissedIds - call.id,
                         dismissedOrder = state.dismissedOrder - call.id
                     )
@@ -508,6 +576,7 @@ class IslandEventOrchestrator(
             state.copy(
                 expandedId = answeredCall.id,
                 requiresKeyboardFocus = false,
+                companionExpandedOverPreemptor = false,
                 dismissedIds = state.dismissedIds - answeredCall.id
             )
         }
@@ -518,15 +587,7 @@ class IslandEventOrchestrator(
         val prev = navigationFlow.value
         navigationFlow.value = nav
         if (nav == null && prev != null) {
-            controlState.update { state ->
-                val shouldClearExpanded = state.expandedId == prev.id
-                state.copy(
-                    expandedId = if (shouldClearExpanded) null else state.expandedId,
-                    requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
-                    dismissedIds = state.dismissedIds - prev.id,
-                    dismissedOrder = state.dismissedOrder - prev.id
-                )
-            }
+            pruneRemovedPayloadId(prev.id)
         }
     }
 
@@ -565,23 +626,68 @@ class IslandEventOrchestrator(
         }
     }
 
+    private fun countActiveRegularPayloads(dismissedIds: Set<String>): Int {
+        var count = 0
+        navigationFlow.value?.let { if (it.id !in dismissedIds) count++ }
+        timerFlow.value?.let { if (it.id !in dismissedIds) count++ }
+        deliveryFlow.value?.let { if (it.id !in dismissedIds) count++ }
+        mediaFlow.value?.let { if (it.id !in dismissedIds) count++ }
+        shelfFlow.value?.let { if (it.id !in dismissedIds) count++ }
+        return count
+    }
+
+    private fun resetSplitSwapIfFewerThanTwoRegular() {
+        controlState.update { state ->
+            if (state.isSplitSwapped && countActiveRegularPayloads(state.dismissedIds) < 2) {
+                state.copy(isSplitSwapped = false)
+            } else {
+                state
+            }
+        }
+    }
+
     private fun pruneRemovedPayloadId(id: String) {
         controlState.update { state ->
             val shouldClearExpanded = state.expandedId == id || state.expandedId == "MIN_$id"
             val hadDismissed = id in state.dismissedIds || id in state.dismissedOrder
-            if (!shouldClearExpanded && !hadDismissed) return@update state
+            val nextDismissedIds = state.dismissedIds - id
+            val shouldResetSwap = state.isSplitSwapped && countActiveRegularPayloads(nextDismissedIds) < 2
+            if (!shouldClearExpanded && !hadDismissed && !shouldResetSwap) return@update state
             state.copy(
                 expandedId = if (shouldClearExpanded) null else state.expandedId,
                 requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
-                dismissedIds = state.dismissedIds - id,
+                companionExpandedOverPreemptor = if (shouldClearExpanded) false else state.companionExpandedOverPreemptor,
+                isSplitSwapped = if (shouldResetSwap) false else state.isSplitSwapped,
+                dismissedIds = nextDismissedIds,
                 dismissedOrder = state.dismissedOrder - id
             )
         }
     }
 
     fun postTransientAlert(alert: IslandPayload.TransientSystemAlert) {
+        val current = transientFlow.value
+        val accepted = IslandSystemStatePolicy.shouldAcceptTransientPreemption(
+            current = current,
+            incoming = alert,
+            hasActiveExpandedCard = uiState.value is IslandUiState.Expanded
+        )
+        if (!accepted) return
+
         transientJob?.cancel()
         transientFlow.value = alert
+        controlState.update { state ->
+            val prevExpandedWasOldTransient = current != null && current.id != alert.id && state.expandedId == current.id
+            if (prevExpandedWasOldTransient) {
+                watchdogJob?.cancel()
+            }
+            state.copy(
+                expandedId = if (prevExpandedWasOldTransient) null else state.expandedId,
+                requiresKeyboardFocus = if (prevExpandedWasOldTransient) false else state.requiresKeyboardFocus,
+                companionExpandedOverPreemptor = if (prevExpandedWasOldTransient) false else state.companionExpandedOverPreemptor,
+                dismissedIds = state.dismissedIds - alert.id,
+                dismissedOrder = state.dismissedOrder - alert.id
+            )
+        }
         transientJob = scope.launch {
             delay(alert.durationMillis)
             transientFlow.compareAndSet(alert, null)
@@ -601,13 +707,16 @@ class IslandEventOrchestrator(
     }
 
     fun dismissTransientAlertAfterDelay(delayMs: Long = 1000L) {
+        val target = transientFlow.value ?: return
         transientJob?.cancel()
         watchdogJob?.cancel()
         transientJob = scope.launch {
             delay(delayMs)
-            collapseToCompact()
+            if ((uiState.value as? IslandUiState.Expanded)?.payload?.id == target.id) {
+                collapseToCompact()
+            }
             delay(320L)
-            transientFlow.value = null
+            transientFlow.compareAndSet(target, null)
         }
     }
 
@@ -623,7 +732,8 @@ class IslandEventOrchestrator(
                 val shouldClearExpanded = state.expandedId == current.id
                 state.copy(
                     expandedId = if (shouldClearExpanded) null else state.expandedId,
-                    requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus
+                    requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
+                    companionExpandedOverPreemptor = if (shouldClearExpanded) false else state.companionExpandedOverPreemptor
                 )
             }
         }
@@ -642,7 +752,8 @@ class IslandEventOrchestrator(
         controlState.update {
             it.copy(
                 expandedId = id,
-                requiresKeyboardFocus = requiresKeyboardFocus
+                requiresKeyboardFocus = requiresKeyboardFocus,
+                companionExpandedOverPreemptor = false
             )
         }
         restartWatchdog()
@@ -677,7 +788,8 @@ class IslandEventOrchestrator(
                 } else {
                     null
                 },
-                requiresKeyboardFocus = false
+                requiresKeyboardFocus = false,
+                companionExpandedOverPreemptor = false
             )
         }
     }
@@ -707,12 +819,78 @@ class IslandEventOrchestrator(
         controlState.update { it.copy(isSplitSwapped = !it.isSplitSwapped) }
     }
 
+    private fun clearNonRingingExpanded(state: ControlState): ControlState {
+        val expanded = state.expandedId
+        if (expanded == null) {
+            return if (state.companionExpandedOverPreemptor || state.requiresKeyboardFocus) {
+                state.copy(requiresKeyboardFocus = false, companionExpandedOverPreemptor = false)
+            } else {
+                state
+            }
+        }
+        val activeCall = callFlow.value
+        val keepRingingOrMin = activeCall != null &&
+            ((expanded == activeCall.id && !activeCall.isOngoing) || expanded == "MIN_${activeCall.id}")
+        if (keepRingingOrMin) {
+            return if (state.companionExpandedOverPreemptor) {
+                state.copy(companionExpandedOverPreemptor = false)
+            } else {
+                state
+            }
+        }
+        watchdogJob?.cancel()
+        return state.copy(
+            expandedId = null,
+            requiresKeyboardFocus = false,
+            companionExpandedOverPreemptor = false
+        )
+    }
+
     fun setSystemForceHidden(hidden: Boolean) {
-        controlState.update { it.copy(forceHiddenBySystem = hidden) }
+        controlState.update { state ->
+            val entering = hidden && !state.forceHiddenBySystem
+            val next = state.copy(forceHiddenBySystem = hidden)
+            if (entering) clearNonRingingExpanded(next) else next
+        }
     }
 
     fun setFullscreenHidden(hidden: Boolean) {
-        controlState.update { it.copy(forceHiddenByFullscreen = hidden) }
+        controlState.update { state ->
+            val entering = hidden && !state.forceHiddenByFullscreen
+            val next = state.copy(forceHiddenByFullscreen = hidden)
+            if (entering) clearNonRingingExpanded(next) else next
+        }
+    }
+
+    fun setNotificationShadeExpanded(expanded: Boolean) {
+        controlState.update { state ->
+            val entering = expanded && !state.forceHiddenByShade
+            val next = state.copy(forceHiddenByShade = expanded)
+            if (entering) clearNonRingingExpanded(next) else next
+        }
+    }
+
+    fun setKeyguardLocked(locked: Boolean) {
+        controlState.update { state ->
+            val entering = locked && !state.isKeyguardLocked
+            val next = state.copy(isKeyguardLocked = locked)
+            if (entering) clearNonRingingExpanded(next) else next
+        }
+    }
+
+    fun setImeVisible(visible: Boolean) {
+        val wasVisible = controlState.value.isImeVisible
+        if (wasVisible == visible) return
+        controlState.update { it.copy(isImeVisible = visible) }
+        if (visible) {
+            val current = uiState.value
+            val isRingingCall = current is IslandUiState.Expanded &&
+                current.payload is IslandPayload.IncomingCall &&
+                !current.payload.isOngoing
+            if (current is IslandUiState.Expanded && !current.requiresKeyboardFocus && !isRingingCall) {
+                collapseToCompact()
+            }
+        }
     }
 
     fun setIdlePillEnabled(enabled: Boolean) {
@@ -755,11 +933,16 @@ class IslandEventOrchestrator(
     fun dismissPayload(id: String) {
         watchdogJob?.cancel()
         controlState.update {
+            val nextDismissedIds = it.dismissedIds + id
+            val shouldResetSwap = it.isSplitSwapped && countActiveRegularPayloads(nextDismissedIds) < 2
+            val shouldClearExpanded = it.expandedId == id || it.expandedId == "MIN_$id"
             it.copy(
-                dismissedIds = it.dismissedIds + id,
+                dismissedIds = nextDismissedIds,
                 dismissedOrder = (it.dismissedOrder - id) + id,
-                expandedId = if (it.expandedId == id || it.expandedId == "MIN_$id") null else it.expandedId,
-                requiresKeyboardFocus = false
+                expandedId = if (shouldClearExpanded) null else it.expandedId,
+                requiresKeyboardFocus = false,
+                companionExpandedOverPreemptor = if (shouldClearExpanded) false else it.companionExpandedOverPreemptor,
+                isSplitSwapped = if (shouldResetSwap) false else it.isSplitSwapped
             )
         }
     }
@@ -851,6 +1034,7 @@ class IslandEventOrchestrator(
             state.copy(
                 expandedId = companion.id,
                 requiresKeyboardFocus = false,
+                companionExpandedOverPreemptor = !shouldSwap,
                 isSplitSwapped = if (shouldSwap) !state.isSplitSwapped else state.isSplitSwapped
             )
         }
@@ -893,10 +1077,15 @@ class IslandEventOrchestrator(
             if (shouldClearExpanded) {
                 watchdogJob?.cancel()
             }
+            val nextDismissedIds = state.dismissedIds.filterNot(::isDemoPayloadId).toSet()
+            val shouldResetSwap = state.isSplitSwapped && countActiveRegularPayloads(nextDismissedIds) < 2
             state.copy(
                 expandedId = if (shouldClearExpanded) null else state.expandedId,
                 requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
-                dismissedIds = state.dismissedIds.filterNot(::isDemoPayloadId).toSet()
+                companionExpandedOverPreemptor = if (shouldClearExpanded) false else state.companionExpandedOverPreemptor,
+                isSplitSwapped = if (shouldResetSwap) false else state.isSplitSwapped,
+                dismissedIds = nextDismissedIds,
+                dismissedOrder = state.dismissedOrder.filterNot(::isDemoPayloadId)
             )
         }
     }
@@ -931,6 +1120,9 @@ class IslandEventOrchestrator(
                 boundsHoldTick = it.boundsHoldTick,
                 forceHiddenBySystem = it.forceHiddenBySystem,
                 forceHiddenByFullscreen = it.forceHiddenByFullscreen,
+                forceHiddenByShade = it.forceHiddenByShade,
+                isKeyguardLocked = it.isKeyguardLocked,
+                isImeVisible = it.isImeVisible,
                 showIdlePill = it.showIdlePill
             )
         }

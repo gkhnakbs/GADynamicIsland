@@ -2,6 +2,7 @@ package com.gkhnakbs.gadynamicisland.core.ui.island.service
 
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,17 +14,19 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Rect
 import android.graphics.RenderEffect
 import android.graphics.Shader
+import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import android.view.Display
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityWindowInfo
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
@@ -51,6 +54,7 @@ import com.gkhnakbs.gadynamicisland.core.ui.island.core.OverlayLifecycleOwner
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.HardwareTelemetryManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandSystemStatePolicy
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.WindowBoundsProfile
 import com.gkhnakbs.gadynamicisland.core.ui.island.shelf.ShelfStorageManager
@@ -84,12 +88,42 @@ class IslandAccessibilityService : AccessibilityService() {
     private lateinit var lifecycleOwner: OverlayLifecycleOwner
     private lateinit var windowController: IslandWindowController
     private lateinit var composeView: IslandOverlayComposeView
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val tempWindowBounds = Rect()
+    private val tempIntBounds = IntArray(4)
     private var animatorScaleObserver: ContentObserver? = null
     private lateinit var shelfStorageManager: ShelfStorageManager
     private lateinit var hardwareTelemetryManager: HardwareTelemetryManager
     private var powerManager: PowerManager? = null
+    private var keyguardManager: KeyguardManager? = null
+    private var displayManager: DisplayManager? = null
+    private var isDisplayListenerRegistered: Boolean = false
+    private var lastDisplayRotation: Int = -1
+    private var lastDisplayOrientation: Int = Configuration.ORIENTATION_UNDEFINED
+    private var lastDisplayWidthPx: Int = 0
+    private var lastDisplayHeightPx: Int = 0
+    private var lastDisplayDensityDpi: Int = 0
     private var lastSelectionPulseRealtimeMs: Long = 0L
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY || !::composeView.isInitialized) return
+            val config = resources.configuration
+            val metrics = resources.displayMetrics
+            val rotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            if (rotation == lastDisplayRotation &&
+                config.orientation == lastDisplayOrientation &&
+                metrics.widthPixels == lastDisplayWidthPx &&
+                metrics.heightPixels == lastDisplayHeightPx &&
+                config.densityDpi == lastDisplayDensityDpi
+            ) {
+                return
+            }
+            resolveAndApplyDisplayOrientationAndCutout(config)
+        }
+    }
 
     private data class WindowApplySnapshot(
         val profile: WindowBoundsProfile,
@@ -106,17 +140,31 @@ class IslandAccessibilityService : AccessibilityService() {
             if (!::lifecycleOwner.isInitialized) return
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    // Ekran kapandığı an Recomposer ve FrameClock'u tamamen uyut (%0 Pil)
+                    // Ekran kapandığı an çalan arama dışındaki açık kartı kapat ve Recomposer'ı uyut
                     val s = orchestrator.uiState.value
-                    if (s is IslandUiState.Hidden || s is IslandUiState.Idle) {
+                    val isRingingCall = s is IslandUiState.Expanded &&
+                        s.payload is IslandPayload.IncomingCall &&
+                        !s.payload.isOngoing
+                    if (s is IslandUiState.Expanded && !isRingingCall) {
+                        orchestrator.collapseToCompact()
+                    }
+                    syncKeyguardState()
+                    val settledState = orchestrator.uiState.value
+                    if (settledState is IslandUiState.Hidden || settledState is IslandUiState.Idle) {
                         orchestrator.onVisualTransitionSettled()
                     }
                     lifecycleOwner.setScreenInteractive(false)
                 }
                 Intent.ACTION_SCREEN_ON -> {
+                    syncKeyguardState()
                     lifecycleOwner.setScreenInteractive(true)
+                    evaluateSystemWindowState()
                     IslandServiceBridge.ensureNotificationListenerReboundIfPermitted(applicationContext)
                     IslandServiceBridge.requestActiveCallReconciliation(applicationContext)
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    syncKeyguardState()
+                    evaluateSystemWindowState()
                 }
             }
         }
@@ -128,6 +176,8 @@ class IslandAccessibilityService : AccessibilityService() {
         val wm = getSystemService(WindowManager::class.java)
         val pm = getSystemService(PowerManager::class.java)
         powerManager = pm
+        keyguardManager = getSystemService(KeyguardManager::class.java)
+        displayManager = getSystemService(DisplayManager::class.java)
 
         lifecycleOwner = OverlayLifecycleOwner().apply {
             onCreate()
@@ -148,9 +198,16 @@ class IslandAccessibilityService : AccessibilityService() {
         IslandServiceBridge.bindTorchControlActions(hardwareTelemetryManager.torchController)
         IslandServiceBridge.bindTelephonyControlActions(hardwareTelemetryManager)
 
-        // İlk açılışta tercih ve yatay ekran kontrolü
+        // İlk açılışta tercih, kilit ekranı ve yatay/ters ekran kontrolü
         IslandServiceBridge.initPreferences(applicationContext)
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        syncKeyguardState()
+        val initMetrics = resources.displayMetrics
+        lastDisplayRotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        lastDisplayOrientation = resources.configuration.orientation
+        lastDisplayWidthPx = initMetrics.widthPixels
+        lastDisplayHeightPx = initMetrics.heightPixels
+        lastDisplayDensityDpi = resources.configuration.densityDpi
+        val isLandscape = shouldHideForCurrentDisplay(resources.configuration)
         orchestrator.setSystemForceHidden(isLandscape)
 
         // Bildirim erişimi açıksa güncelleme/yeniden başlatma sonrası backoff beklemeden hemen bağla
@@ -238,7 +295,7 @@ class IslandAccessibilityService : AccessibilityService() {
 
         windowController.attachView(composeView)
         orchestrator.setRendererAttached(true)
-        evaluateFullscreenFromWindows()
+        evaluateSystemWindowState()
         com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.overlayViewRef =
             java.lang.ref.WeakReference(composeView)
         com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.overlayAttached.value = true
@@ -249,6 +306,7 @@ class IslandAccessibilityService : AccessibilityService() {
         observeWindowProfileChanges()
         observeCalibrationOffsets()
         registerScreenPowerReceiver()
+        registerDisplayListener()
         registerAnimatorScaleObserver()
 
         IslandServiceBridge.setServiceConnected(true)
@@ -315,21 +373,76 @@ class IslandAccessibilityService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Cihaz yatay (Landscape) konuma geçtiğinde kamera deliği yana kayacağı için adayı gizle
-        val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
-        orchestrator.setSystemForceHidden(isLandscape)
-        if (!isLandscape && ::composeView.isInitialized) {
+        resolveAndApplyDisplayOrientationAndCutout(newConfig)
+    }
+
+    private fun shouldHideForCurrentDisplay(config: Configuration): Boolean {
+        val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+        val rotation = defaultDisplay?.rotation ?: Surface.ROTATION_0
+        val cutout = defaultDisplay?.cutout
+        val hasTopCutout = cutout?.boundingRectTop?.isEmpty == false
+        val hasBottomCutout = cutout?.boundingRectBottom?.isEmpty == false
+        return IslandSystemStatePolicy.shouldForceHideForDisplay(
+            orientation = config.orientation,
+            rotation = rotation,
+            hasTopCutout = hasTopCutout,
+            hasBottomCutout = hasBottomCutout
+        )
+    }
+
+    private fun resolveAndApplyDisplayOrientationAndCutout(config: Configuration = resources.configuration) {
+        val metrics = resources.displayMetrics
+        lastDisplayRotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        lastDisplayOrientation = config.orientation
+        lastDisplayWidthPx = metrics.widthPixels
+        lastDisplayHeightPx = metrics.heightPixels
+        lastDisplayDensityDpi = config.densityDpi
+
+        val shouldHide = shouldHideForCurrentDisplay(config)
+        if (shouldHide) {
+            orchestrator.setSystemForceHidden(true)
+            return
+        }
+        // Dikey dönüşte stale cutout olmaması için ÖNCE geometriyi ve pencere bayraklarını güncelle
+        if (::composeView.isInitialized && ::windowController.isInitialized) {
+            windowController.detectDisplayCutout(composeView)
+            evaluateSystemWindowState()
+        }
+        orchestrator.setSystemForceHidden(false)
+        if (::composeView.isInitialized && ::windowController.isInitialized) {
             composeView.post {
                 windowController.detectDisplayCutout(composeView)
-                evaluateFullscreenFromWindows()
+                evaluateSystemWindowState()
             }
         }
+    }
+
+    private fun syncKeyguardState(): Boolean {
+        val locked = keyguardManager?.isKeyguardLocked == true
+        orchestrator.setKeyguardLocked(locked)
+        return locked
+    }
+
+    private fun registerDisplayListener() {
+        if (isDisplayListenerRegistered) return
+        val dm = displayManager ?: return
+        runCatching {
+            dm.registerDisplayListener(displayListener, mainHandler)
+            isDisplayListenerRegistered = true
+        }
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!isDisplayListenerRegistered) return
+        isDisplayListenerRegistered = false
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
     }
 
     private fun registerScreenPowerReceiver() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         ContextCompat.registerReceiver(
             this,
@@ -342,14 +455,15 @@ class IslandAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val count = com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.accessibilityEventsReceived.incrementAndGet()
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            evaluateFullscreenFromWindows()
+            evaluateSystemWindowState()
         }
         if (Log.isLoggable("ISLAND_A11Y_IPC", Log.DEBUG)) {
             Log.d("ISLAND_A11Y_IPC", "type=${event?.eventType} pkg=${event?.packageName} count=$count")
         }
     }
 
-    private fun evaluateFullscreenFromWindows() {
+    private fun evaluateSystemWindowState() {
+        val locked = syncKeyguardState()
         val activeWindows = runCatching { windows }.getOrNull() ?: return
         val metrics = resources.displayMetrics
         val displayW = metrics.widthPixels
@@ -362,32 +476,35 @@ class IslandAccessibilityService : AccessibilityService() {
                 ?.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())?.top
         }.getOrNull()?.takeIf { it > 0 } ?: (metrics.density * 36f).toInt().coerceAtLeast(1)
 
-        var hasTopStatusBarWindow = false
-        var hasFullHeightAppCoveringTop = false
         val rect = tempWindowBounds
-        for (i in 0 until activeWindows.size) {
-            val w = activeWindows[i]
-            w.getBoundsInScreen(rect)
-            when (w.type) {
-                AccessibilityWindowInfo.TYPE_SYSTEM -> {
-                    if (rect.top == 0 && rect.bottom in 1..(statusBarH * 2) && rect.width() >= displayW / 2) {
-                        hasTopStatusBarWindow = true
-                    }
-                }
-                AccessibilityWindowInfo.TYPE_APPLICATION -> {
-                    if (rect.top == 0 && rect.bottom >= displayH - statusBarH) {
-                        hasFullHeightAppCoveringTop = true
-                    }
-                }
-            }
-        }
-        orchestrator.setFullscreenHidden(!hasTopStatusBarWindow && hasFullHeightAppCoveringTop)
+        val eval = IslandSystemStatePolicy.evaluateWindowFlags(
+            displayW = displayW,
+            displayH = displayH,
+            density = metrics.density,
+            statusBarH = statusBarH,
+            isKeyguardLocked = locked,
+            windowCount = activeWindows.size,
+            outBounds = tempIntBounds,
+            fillBoundsAt = { idx, out ->
+                activeWindows[idx].getBoundsInScreen(rect)
+                out[0] = rect.left
+                out[1] = rect.top
+                out[2] = rect.right
+                out[3] = rect.bottom
+            },
+            typeAt = { idx -> activeWindows[idx].type },
+            isPipAt = { idx -> activeWindows[idx].isInPictureInPictureMode }
+        )
+        if (!eval.hasAnyWindow) return
+        orchestrator.setNotificationShadeExpanded(eval.isNotificationShadeExpanded)
+        orchestrator.setFullscreenHidden(eval.isFullscreen)
+        orchestrator.setImeVisible(eval.isImeVisible)
     }
 
     private fun registerAnimatorScaleObserver() {
         syncAnimatorDurationScale()
         val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE) ?: return
-        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        val observer = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 syncAnimatorDurationScale()
             }
@@ -422,6 +539,7 @@ class IslandAccessibilityService : AccessibilityService() {
         IslandServiceBridge.bindTorchControlActions(null)
         IslandServiceBridge.bindTelephonyControlActions(null)
         super.onDestroy()
+        unregisterDisplayListener()
         unregisterAnimatorScaleObserver()
         runCatching { unregisterReceiver(screenPowerReceiver) }
         if (::hardwareTelemetryManager.isInitialized) {

@@ -44,6 +44,9 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
     // sbn.key -> Hangi orkestratör kanalına yazıldığı (Bildirim silindiğinde temizlemek için)
     private val activeKeySlotMap = ConcurrentHashMap<String, PayloadSlot>()
 
+    // sbn.key -> Çağrı dışı bildirimlerde "latest-wins" birleştirme kuyruğu
+    private val pendingByKey = ConcurrentHashMap<String, StatusBarNotification>()
+
     private enum class PayloadSlot {
         CALL, NAVIGATION, TIMER, DELIVERY, TRANSIENT
     }
@@ -89,6 +92,7 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
         mediaControllerManager = null
         signatureDebounceMap.clear()
         activeKeySlotMap.clear()
+        pendingByKey.clear()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -135,13 +139,22 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
                 processPostedNotification(sbn)
             }
         } else {
-            serviceScope.launch {
-                processPostedNotification(sbn)
+            // Per-key latest-wins conflation: rapid bursts coalesce without stalling or resurrecting removals
+            if (signatureDebounceMap.size > 256) {
+                signatureDebounceMap.keys.removeAll { !activeKeySlotMap.containsKey(it) }
+            }
+            val wasPending = pendingByKey.put(key, sbn) != null
+            if (!wasPending) {
+                serviceScope.launch {
+                    val latest = pendingByKey.remove(key) ?: return@launch
+                    processPostedNotification(latest)
+                }
             }
         }
     }
 
     private fun evictPreviousSlotIfPresent(key: String) {
+        pendingByKey.remove(key)
         signatureDebounceMap.remove(key)
         val previousSlot = activeKeySlotMap.remove(key) ?: return
         val orchestrator = IslandServiceBridge.orchestrator
@@ -175,6 +188,7 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val key = sbn?.key ?: return
+        pendingByKey.remove(key)
         signatureDebounceMap.remove(key)
         val slot = activeKeySlotMap.remove(key) ?: return
         val orchestrator = IslandServiceBridge.orchestrator

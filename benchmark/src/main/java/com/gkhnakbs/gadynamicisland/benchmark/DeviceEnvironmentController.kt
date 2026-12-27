@@ -16,13 +16,15 @@ object DeviceEnvironmentController {
         "$TARGET_PACKAGE/.core.ui.island.service.IslandAccessibilityService"
     const val A11Y_SERVICE_FULL_COMPONENT =
         "$TARGET_PACKAGE/com.gkhnakbs.gadynamicisland.core.ui.island.service.IslandAccessibilityService"
+    const val NLS_COMPONENT =
+        "$TARGET_PACKAGE/com.gkhnakbs.gadynamicisland.core.ui.island.notification.IslandNotificationListenerService"
     const val BENCH_ACTIVITY_COMPONENT =
         "$TARGET_PACKAGE/.benchmark.IslandBenchmarkActivity"
 
     private data class SavedSettings(
         val accessibilityEnabled: String,
         val enabledAccessibilityServices: String,
-        val enabledNotificationListeners: String,
+        val hadTargetNotificationListener: Boolean,
         val peakRefreshRate: String,
         val minRefreshRate: String,
         val refreshRateMode: String,
@@ -39,7 +41,7 @@ object DeviceEnvironmentController {
             saved = SavedSettings(
                 accessibilityEnabled = readSetting(device, "secure", "accessibility_enabled"),
                 enabledAccessibilityServices = readSetting(device, "secure", "enabled_accessibility_services"),
-                enabledNotificationListeners = readSetting(device, "secure", "enabled_notification_listeners"),
+                hadTargetNotificationListener = isTargetNotificationListenerEnabled(device),
                 peakRefreshRate = readSetting(device, "system", "peak_refresh_rate"),
                 minRefreshRate = readSetting(device, "system", "min_refresh_rate"),
                 refreshRateMode = readSetting(device, "secure", "refresh_rate_mode"),
@@ -66,16 +68,15 @@ object DeviceEnvironmentController {
         verifyDeviceHealthAndDisplay(device)
     }
 
+    private fun isTargetNotificationListenerEnabled(device: UiDevice): Boolean {
+        val setting = readSetting(device, "secure", "enabled_notification_listeners")
+        if (setting.contains(TARGET_PACKAGE)) return true
+        val dump = device.executeShellCommand("dumpsys notification --noredact")
+        return dump.contains(NLS_COMPONENT)
+    }
+
     private fun excludeTargetNotificationListener(device: UiDevice) {
-        val current = readSetting(device, "secure", "enabled_notification_listeners")
-        if (current.isBlank() || current == "null" || !current.contains(TARGET_PACKAGE)) return
-        val filtered = current.split(":")
-            .filter { it.isNotBlank() && !it.startsWith("$TARGET_PACKAGE/") }
-        if (filtered.isEmpty()) {
-            device.executeShellCommand("settings delete secure enabled_notification_listeners")
-        } else {
-            device.executeShellCommand("settings put secure enabled_notification_listeners ${filtered.joinToString(":")}")
-        }
+        device.executeShellCommand("cmd notification disallow_listener $NLS_COMPONENT")
     }
 
     fun verifyDeviceHealthAndDisplay(device: UiDevice) {
@@ -172,7 +173,9 @@ object DeviceEnvironmentController {
         try {
             restoreSetting(device, "secure", "enabled_accessibility_services", s.enabledAccessibilityServices)
             restoreSetting(device, "secure", "accessibility_enabled", s.accessibilityEnabled)
-            restoreSetting(device, "secure", "enabled_notification_listeners", s.enabledNotificationListeners)
+            if (s.hadTargetNotificationListener) {
+                device.executeShellCommand("cmd notification allow_listener $NLS_COMPONENT")
+            }
             restoreSetting(device, "system", "peak_refresh_rate", s.peakRefreshRate)
             restoreSetting(device, "system", "min_refresh_rate", s.minRefreshRate)
             restoreSetting(device, "secure", "refresh_rate_mode", s.refreshRateMode)

@@ -52,6 +52,7 @@ object IslandBenchmarkDriver {
     const val SCENARIO_STEADY_TIMER = "steady_expanded_timer"
     const val SCENARIO_SPLIT_MERGE_DETACH = "split_merge_detach"
     const val SCENARIO_GESTURE_TOUCH_DRAG_DISMISS = "gesture_touch_drag_dismiss"
+    const val SCENARIO_RAPID_EVENT_BURST = "rapid_event_burst_arbitration"
     const val SCENARIO_IDLE = "idle"
     const val SCENARIO_IDLE_PILL = "idle_pill"
 
@@ -110,8 +111,13 @@ object IslandBenchmarkDriver {
 
                 when (scenario) {
                     SCENARIO_EXPAND_COLLAPSE, SCENARIO_SPLIT_MERGE_DETACH, SCENARIO_INTERRUPT_MID_FLIGHT,
-                    SCENARIO_GESTURE_TOUCH_DRAG_DISMISS -> {
-                        if (scenario == SCENARIO_GESTURE_TOUCH_DRAG_DISMISS) {
+                    SCENARIO_GESTURE_TOUCH_DRAG_DISMISS, SCENARIO_RAPID_EVENT_BURST -> {
+                        orchestrator.setSystemForceHidden(false)
+                        orchestrator.setFullscreenHidden(false)
+                        orchestrator.setNotificationShadeExpanded(false)
+                        orchestrator.setKeyguardLocked(false)
+                        orchestrator.setImeVisible(false)
+                        if (scenario == SCENARIO_GESTURE_TOUCH_DRAG_DISMISS || scenario == SCENARIO_RAPID_EVENT_BURST) {
                             IslandPreferences.setLongPressExpandHintShown(appContext, true)
                             orchestrator.setIdlePillEnabled(true)
                         }
@@ -493,6 +499,93 @@ object IslandBenchmarkDriver {
                         completedTransitions += 1
                     }
 
+                    SCENARIO_RAPID_EVENT_BURST -> {
+                        val orchestrator = IslandServiceBridge.orchestrator
+                        val media = createMediaPayload()
+                        val nav = createNavPayload()
+                        val timer = createTimerPayload()
+                        val otp = IslandPayload.TransientSystemAlert(
+                            id = "sms_otp_bench",
+                            title = "Banka",
+                            subtitle = "Doğrulama Kodu",
+                            badgeText = "482910",
+                            copyableText = "482910",
+                            durationMillis = 4_000L
+                        )
+                        val hint = IslandPayload.TransientSystemAlert(
+                            id = "hint_bench_ignored",
+                            title = "İpucu",
+                            subtitle = "Basılı tutun",
+                            badgeText = "İpucu",
+                            durationMillis = 2_000L
+                        )
+                        try {
+                            // 1. Media + Nav -> Split
+                            orchestrator.updateNavigation(nav)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Split }
+                            completedTransitions += 1
+                            awaitFrames(4)
+
+                            // 2. Timer preemption over Media/Nav
+                            orchestrator.updateTimer(timer)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Split && it.primary.id == nav.id }
+                            completedTransitions += 1
+                            awaitFrames(4)
+
+                            // 3. Transient OTP burst + rejected low-urgency hint
+                            orchestrator.postTransientAlert(otp)
+                            orchestrator.postTransientAlert(hint)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Compact && it.payload.id == otp.id }
+                            completedTransitions += 1
+                            awaitFrames(4)
+
+                            // 4. Expand + IME auto-collapse
+                            orchestrator.expandPayload(otp.id, requiresKeyboardFocus = false)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Expanded && it.payload.id == otp.id }
+                            orchestrator.setImeVisible(true)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Compact && it.payload.id == otp.id }
+                            orchestrator.setImeVisible(false)
+                            completedTransitions += 1
+                            awaitFrames(4)
+
+                            // 5. Notification shade hide & restore
+                            orchestrator.setNotificationShadeExpanded(true)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Hidden }
+                            orchestrator.setNotificationShadeExpanded(false)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Compact && it.payload.id == otp.id }
+                            completedTransitions += 1
+                            awaitFrames(4)
+
+                            // 6. Fullscreen hide & restore
+                            orchestrator.setFullscreenHidden(true)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Hidden }
+                            orchestrator.setFullscreenHidden(false)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Compact && it.payload.id == otp.id }
+                            completedTransitions += 1
+                            awaitFrames(4)
+
+                            // 7. Clear burst extras and return to settled Compact:Media
+                            val seq = IslandDiagnostics.hostMorphCompletedSeq.value
+                            orchestrator.clearTransientAlertIf { it.id == otp.id }
+                            orchestrator.updateNavigation(null)
+                            orchestrator.updateTimer(null)
+                            orchestrator.updateMedia(media)
+                            awaitUiState(timeoutMs = 2_500L) { it is IslandUiState.Compact && it.payload.id == media.id }
+                            awaitHostMorphAfter(seq, timeoutMs = 4_000L)
+                            completedTransitions += 1
+                            awaitFrames(2)
+                        } finally {
+                            orchestrator.setSystemForceHidden(false)
+                            orchestrator.setFullscreenHidden(false)
+                            orchestrator.setNotificationShadeExpanded(false)
+                            orchestrator.setKeyguardLocked(false)
+                            orchestrator.setImeVisible(false)
+                            orchestrator.clearTransientAlertIf { it.id == otp.id }
+                            orchestrator.updateNavigation(null)
+                            orchestrator.updateTimer(null)
+                        }
+                    }
+
                     else -> error("Unsupported RUN scenario: $scenario")
                 }
 
@@ -551,6 +644,11 @@ object IslandBenchmarkDriver {
         activeJob = null
         IslandMotionTuning.update { it.copy(slowMotionEnabled = false) }
         IslandServiceBridge.orchestrator.clearAll()
+        IslandServiceBridge.orchestrator.setSystemForceHidden(false)
+        IslandServiceBridge.orchestrator.setFullscreenHidden(false)
+        IslandServiceBridge.orchestrator.setNotificationShadeExpanded(false)
+        IslandServiceBridge.orchestrator.setKeyguardLocked(false)
+        IslandServiceBridge.orchestrator.setImeVisible(false)
         IslandServiceBridge.orchestrator.setIdlePillEnabled(IslandPreferences.isIdlePillEnabled(context))
         IslandDiagnostics.reset()
         IslandDiagnostics.isEnabled = false

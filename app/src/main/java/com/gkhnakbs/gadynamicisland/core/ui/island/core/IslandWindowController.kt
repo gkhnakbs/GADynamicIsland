@@ -53,6 +53,8 @@ class IslandWindowController(
     private var currentProfile: WindowBoundsProfile? = null
     private var currentFocusable: Boolean = false
     private var currentUntouchable: Boolean = true
+    private var lastMeasuredScreenWidthPx: Int = 0
+    private var lastMeasuredDensity: Float = 0f
 
     private val _cutoutGeometryFlow = MutableStateFlow(
         CutoutGeometry(
@@ -534,7 +536,7 @@ class IslandWindowController(
         composeView.visibility = View.VISIBLE
         layoutParams.width = 1
         layoutParams.height = 1
-        layoutParams.x = cutoutGeometry.centerX + userOffsetXInPx
+        layoutParams.x = userOffsetXInPx
         layoutParams.y = cutoutGeometry.topY + userOffsetYInPx
         layoutParams.flags = BASE_COMPACT_FLAGS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
@@ -574,14 +576,19 @@ class IslandWindowController(
      */
     fun detectDisplayCutout(rootView: View? = null) {
         val newGeometry = computeCutoutGeometry(context, windowManager)
+        val screenWidthPx = context.resources.displayMetrics.widthPixels
+        val currentDensity = context.resources.displayMetrics.density
 
-        val geometryChanged = cutoutGeometry != newGeometry
+        val geometryChanged = cutoutGeometry != newGeometry ||
+            lastMeasuredScreenWidthPx != screenWidthPx ||
+            lastMeasuredDensity != currentDensity
         cutoutGeometry = newGeometry
+        lastMeasuredScreenWidthPx = screenWidthPx
+        lastMeasuredDensity = currentDensity
         IslandServiceBridge.updateCutoutGeometry(newGeometry)
 
         val activeProfile = currentProfile
         if (geometryChanged && isViewAttached && rootView != null && activeProfile != null && activeProfile != WindowBoundsProfile.ZERO_HIDDEN) {
-            val screenWidthPx = context.resources.displayMetrics.widthPixels
             val (targetW, targetH) = computeWindowSizePx(activeProfile, newGeometry, density, screenWidthPx)
             val isExpandedProfile = activeProfile == WindowBoundsProfile.EXPANDED_CALL_PILL ||
                 activeProfile == WindowBoundsProfile.EXPANDED_CHARGE_CARD ||
@@ -608,7 +615,7 @@ class IslandWindowController(
         userOffsetYInPx = offsetYPx
 
         if (isViewAttached && composeView != null && currentProfile != null && currentProfile != WindowBoundsProfile.ZERO_HIDDEN) {
-            layoutParams.x = cutoutGeometry.centerX + userOffsetXInPx
+            layoutParams.x = userOffsetXInPx
             layoutParams.y = cutoutGeometry.topY + userOffsetYInPx
             windowManager.updateViewLayout(composeView, layoutParams)
         }

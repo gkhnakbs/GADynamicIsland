@@ -88,6 +88,15 @@ class DynamicIslandMacrobenchmark {
     )
 
     @Test
+    fun rapidEventBurstArbitration() = runMacroScenario(
+        scenario = SCENARIO_RAPID_EVENT_BURST,
+        expectedTransitions = 7,
+        minOverlayFrames = 20,
+        metrics = listOf(FrameTimingMetric()),
+        expectedFinalUiState = "Compact:Media"
+    )
+
+    @Test
     fun idleAccessibilityBound() {
         val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
         val framesList = mutableListOf<Int>()
@@ -417,6 +426,7 @@ class DynamicIslandMacrobenchmark {
         private const val SCENARIO_STEADY_TIMER = "steady_expanded_timer"
         private const val SCENARIO_SPLIT_MERGE_DETACH = "split_merge_detach"
         private const val SCENARIO_GESTURE_TOUCH_DRAG_DISMISS = "gesture_touch_drag_dismiss"
+        private const val SCENARIO_RAPID_EVENT_BURST = "rapid_event_burst_arbitration"
         private const val SCENARIO_IDLE = "idle"
         private const val SCENARIO_IDLE_PILL = "idle_pill"
 

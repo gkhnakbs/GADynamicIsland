@@ -1,6 +1,6 @@
 # Dynamic Island Optimization — Main Goal & Phase 0 Audit
 
-> **Status:** Phase 4 Complete (Measured on Release/Benchmark Build) — Awaiting User Approval before Phase 5  
+> **Status:** Phase 5 Complete (Measured on Release/Benchmark Build) — Awaiting User Approval before Phase 6  
 > **Rule:** Do **NOT** rewrite the project. Optimize incrementally, one small reviewable phase at a time. Measure every phase on a **release build** (Macrobenchmark `FrameTimingMetric`, Perfetto, recomposition counts, idle CPU). Never claim an unmeasured improvement.
 
 ---
@@ -385,5 +385,54 @@ Each phase ships as a small, reviewable change and is verified on a **release bu
 
 ---
 
+## Phase 5 Results — Edge-Case & System-State Hardening
+
+### Explicit 8-Item Edge-Case & System-State Behavior Matrix
+
+| # | Dimension | Policy & Implementation | Primary Files |
+|---|---|---|---|
+| 1 | **Landscape & Inverted Portrait** | `ORIENTATION_LANDSCAPE`, `ROTATION_90`/`270`, and `ROTATION_180` (only when punch-hole moved to bottom: `!hasTopCutout && hasBottomCutout`) immediately force `ZERO_HIDDEN` + `Hidden`, clearing stale non-ringing `expandedId`. Portrait return refreshes `detectDisplayCutout` and window state **before** clearing `forceHiddenBySystem` to avoid stale cutout bounds. | `IslandSystemStatePolicy.kt`, `IslandAccessibilityService.kt`, `IslandEventOrchestrator.kt` |
+| 2 | **Fullscreen Video / Immersive** | Zero-allocation `evaluateWindowFlags` checks missing top `TYPE_SYSTEM` status bar + full-height `TYPE_APPLICATION` (`width ≥ 80%`), ignoring PiP (`isInPictureInPictureMode`) and narrow popups. Hides Idle/Compact/Expanded/Ongoing call; **ringing `IncomingCall` breaks through**. | `IslandSystemStatePolicy.kt`, `IslandAccessibilityService.kt`, `IslandEventOrchestrator.kt` |
+| 3 | **Lock Screen (`KeyguardManager`)** | Synced via `onServiceConnected`, `ACTION_SCREEN_ON`/`OFF`, `ACTION_USER_PRESENT`, and `TYPE_WINDOWS_CHANGED`. Hides Idle pill (protects Face Unlock ring), suppresses OTP (`copyableText != null`), Navigation, Delivery, and NotchShelf; allows `IncomingCall`, hardware alerts (`hw_*`/battery), `Media`, and `Timer`. Collapses non-ringing expanded cards on lock and blocks non-call tap-to-open behind Keyguard. | `IslandSystemStatePolicy.kt`, `IslandAccessibilityService.kt`, `IslandEventOrchestrator.kt`, `DynamicIslandHost.kt` |
+| 4 | **IME Keyboard** | Detects `TYPE_INPUT_METHOD` windows `≥ 80 dp` (ignores smaller stubs). Edge-triggered `false → true` auto-collapses non-focusable (`!requiresKeyboardFocus`), non-ringing `Expanded` cards to `Compact` while keeping Compact OTP visible. | `IslandSystemStatePolicy.kt`, `IslandEventOrchestrator.kt` |
+| 5 | **Notification Shade** | Full-screen `TYPE_SYSTEM` overlay (`top == 0`, `w ≥ 85%`, `h ≥ 40%`) gated with **`!isKeyguardLocked`** (disambiguates One UI Keyguard sharing the `NotificationShade` window). Hides normal states and ongoing calls; **ringing `IncomingCall` breaks through**. | `IslandSystemStatePolicy.kt`, `IslandAccessibilityService.kt`, `IslandEventOrchestrator.kt` |
+| 6 | **Rotation / Display Changes** | `DisplayManager.DisplayListener` (default display only) caches `rotation`, `orientation`, `widthPx`, `heightPx`, and `densityDpi` to ignore Samsung LTPO refresh-rate/brightness churn. `IslandWindowController` fixes `layoutParams.x = userOffsetXInPx` in warmup & offset updates and tracks `lastMeasuredScreenWidthPx`/`lastMeasuredDensity`. | `IslandAccessibilityService.kt`, `IslandWindowController.kt` |
+| 7 | **Rapid Successive Event Bursts** | `postTransientAlert` gates preemption by urgency (`hint_=0`, standard=`1`, OTP/hardware=`2`; equal urgency replaces cleanly preserving Charge-over-OTP spec). `dismissTransientAlertAfterDelay` uses target-scoped `compareAndSet`. `IslandNotificationListenerService` uses per-key `pendingByKey` latest-wins conflation (cleared on remove/evict/disconnect) and caps `signatureDebounceMap` at `256` keys (`!activeKeySlotMap.containsKey(it)`). `IslandMediaControllerManager` keeps a live `activeControllers` list and deduplicates timeline jitter `≤ 500 ms`. | `IslandSystemStatePolicy.kt`, `IslandEventOrchestrator.kt`, `IslandNotificationListenerService.kt`, `IslandMediaControllerManager.kt` |
+| 8 | **Priority Arbitration** | Strict weight order (`CRITICAL_CALL > TRANSIENT_ALERT > NAVIGATION > TIMER > DELIVERY > MEDIA > SHELF`). New ringing calls clear stale non-call `expandedId`. Fixed Phase 4 `"Geç"` companion switcher bug via `companionExpandedOverPreemptor` (switching from expanded ongoing call / transient alert to a regular companion and back). Resets `isSplitSwapped` when `< 2` regular payloads remain. | `IslandEventOrchestrator.kt` |
+
+### Root Causes Caught & Fixed During Phase 5 Hardware Verification
+1. **`ConcurrentHashMap` contains semantics:** Kotlin compiler flagged `it !in activeKeySlotMap` (calls `containsValue` instead of `containsKey`) in `IslandNotificationListenerService.kt`; replaced with `!activeKeySlotMap.containsKey(it)`.
+2. **Android 17 NLS benchmark isolation:** `settings put secure enabled_notification_listeners` did **not** unbind `IslandNotificationListenerService` inside `NotificationManagerService`, allowing it to re-bind mid-test and publish `updateMedia(null)` (causing `expandCollapseMorph` iter000 3000 ms timeout, `interruptMidFlightMorph` Cycle 1 `height=126`, and `steadyExpandedTimer` iter0..1 `host=1/3`). Switched `DeviceEnvironmentController.kt` to `cmd notification disallow_listener` / `allow_listener` (restoration confirmed in `dumpsys notification --noredact`).
+3. **Samsung LTPO `onDisplayChanged` noise:** Added rotation/orientation/resolution/density cache guard inside `IslandAccessibilityService.displayListener` so refresh-rate/brightness changes never re-run geometry or window evaluation.
+4. **Live S23 Notification Shade Verification (`RFCW712V39X`, Android 17 / API 37):**
+   - Before shade: `Compact:Media` (`667×126`, `visibility=0`).
+   - During shade (`cmd statusbar expand-notifications`; `TYPE_SYSTEM`, `Rect(0, 0 - 1080, 2340)`): **`Hidden` (`0×0`, `visibility=8`)**.
+   - After shade (`cmd statusbar collapse`): **`Compact:Media` (`667×126`, `visibility=0`)**.
+
+### Phase 4 vs Phase 5 — Final Installed APKs (`RFCW712V39X`, 11/11 Tests × 10 Iters, `Thermal Status: 0`, `120.0 Hz`, 0 Errors)
+
+- **Environment:** `SM-S911B` (Android 17 / API 37), `120.0 Hz` locked (`mActiveRenderFrameRate=120.00001Hz`), `Thermal Status: 0`, battery `100%`, `AC powered: true`.
+- **Runs:** Executed via `am instrument -e additionalTestOutputDir ...` across 3 batches on identical final Phase 5 APKs (`phase5_final_b1.json`, `phase5_final_b2.json`, `phase5_final_b3.json`) with exact `overrun > 0%` computed from raw `sampledMetrics.frameOverrunMs.runs`. `IslandNotificationListenerService` confirmed restored and bound after Batch 3.
+
+| Scenario | `ov > 0%` (P5 Exact) | `cpuMs` p50 / p90 / p95 / p99 (P4 → **P5**) | `overrunMs` p50 / p90 / p95 / p99 (P4 → **P5**) | `frameCount` (P4 → **P5**) | Recomps (`host/cmp/med/tmr/spl`) | `a11yEvents` |
+|---|---|---|---|---|---|---|
+| `expandCollapseMorph` | **`10.25%`** (**PASS ≤12.5%**) | `4.265 / 6.642 / 7.588 / 11.914` → **`4.063 / 6.968 / 8.768 / 12.452`** (**p90 PASS ≤8.25**) | `-1.240 / -0.494 / +0.777 / +18.347` → **`-1.247 / +0.165 / +2.955 / +18.302`** | `785.5` → `788.0` | **`12 / 0 / 4 / 0 / 0`** | `1` |
+| `splitMergeDetach` | **`3.10%`** | `4.604 / 6.435 / 6.740 / 9.895` → **`4.612 / 6.070 / 6.532 / 10.733`** (p90 **`-0.365 ms`**) | `-1.750 / -0.665 / -0.254 / +18.092` → **`-1.292 / -0.871 / -0.522 / +17.807`** | `606.5` → `606.5` | `16 / 8 / 0 / 0 / 0` | `1` |
+| `steadyExpandedMedia` | **`8.22%`** | `3.401 / 6.444 / 6.752 / 7.394` → **`3.480 / 6.509 / 6.926 / 7.696`** | `-3.316 / -0.213 / +0.402 / +1.450` → **`-3.300 / -0.197 / +0.559 / +1.565`** | `105.0` → `105.0` | **`0 / 0 / 0 / 0 / 0`** | **`0`** |
+| `steadyExpandedTimer` | `34.71%` *(614 MHz EAS)* | `4.246 / 7.094 / 7.401 / 7.869` → **`4.197 / 7.419 / 7.640 / 8.126`** | `-2.027 / +2.061 / +9.080 / +10.397` → **`-2.122 / +7.400 / +9.539 / +10.550`** | `31.0` → `31.0` | **`0 / 0 / 0 / 0 / 0`** | **`0`** |
+| `interruptMidFlightMorph` | **`10.99%`** | `4.718 / 6.668 / 8.322 / 16.173` → **`4.584 / 7.032 / 9.499 / 14.833`** (p99 **`-1.340 ms`**) | `-1.228 / -0.355 / +7.221 / +22.715` → **`-1.129 / +0.570 / +7.423 / +20.915`** | `1558.0` → `1564.5` | `32 / 0 / 8 / 0 / 0` | `5–6` |
+| `gestureTouchDragDismiss` | **`6.66%`** | `3.079 / 6.571 / 7.707 / 10.984` → **`2.724 / 6.477 / 7.834 / 11.280`** | `-1.365 / -0.546 / +0.812 / +10.218` → **`-2.994 / -0.676 / +0.956 / +10.346`** | `391.0` → `392.0` | **`5 / 1 / 1 / 0 / 0`** (**0 drag recomps**) | `3` |
+| `rapidEventBurstArbitration` | **`7.85%`** (**10/10 PASS**) | — → **`2.614 / 4.534 / 9.625 / 13.374`** | — → **`-1.303 / -0.846 / +3.805 / +10.848`** | — → `98.0` | **`9 / 3 / 0 / 0 / 0`** | `2` |
+| `idleAccessibilityBound` | **`0` frames** | `cpuMs`: `0.00 / 10.00 / 10.00` (`CLK_TCK=100`) | — | **`0` (`0/0/0`)** | — | **`0 / 0`** |
+| `idlePillVisibleBound` | **`0` frames** | `cpuMs`: `0.00 / 0.00 / 10.00` (`CLK_TCK=100`) | — | **`0` (`0/0/0`)** | — | **`0 / 0`** |
+
+- **`TabularDigitsCanvas.draw` trace cost (P4 → P5 median):**
+  - **Media (`steady_expanded_media`, 3.0s):** avg `0.169 → 0.155 ms` (min `0.103`, max `0.200`), count `26.0` (min `26.0`, max `28.0`), sum `4.402 → 4.239 ms` (`frameCount` `106.0`, `ov>0=7.34%`, `cpu` `3.482/6.521/6.871/7.739 ms`, `ov` `-3.206/-0.252/+0.424/+1.533 ms`).
+  - **Timer (`steady_expanded_timer`, 3.0s):** avg `0.279 → 0.275 ms` (min `0.242`, max `0.346`), count `32.0` (min `32.0`, max `33.0`), sum `9.054 → 8.912 ms` (`frameCount` `31.0`, `ov>0=28.43%`, `cpu` `4.303/7.288/7.590/7.850 ms`, `ov` `-2.212/+1.633/+8.215/+10.720 ms`).
+- **Unit tests & builds:** `:app:testDebugUnitTest` (`17` suites, `131` tests, `0` failures, `0` errors, incl. `Phase5EdgeCasesAndSystemStateTest`); `:app:assembleRelease`, `:app:assembleBenchmark`, and `:benchmark:assembleBenchmark` all green.
+- **Git state:** Phase 4 committed locally as `a015f91`. Phase 5 changes are intentionally left **uncommitted** in the working tree awaiting user review before Phase 6.
+
+---
+
 ## Open Decisions — Resolved
-Phase 3 locked `incomingBlurMaxDp = 0f` default (4-step quantized blur remains live-tunable `0..12 dp` in debug panel). Phase 4 complete and verified (10/10 Macrobenchmark scenarios PASS); **waiting for user review before committing and starting Phase 5 (edge-case & system-state hardening)**.
+Phase 3 locked `incomingBlurMaxDp = 0f` default. Phase 4 committed locally (`a015f91`). Phase 5 complete and verified (11/11 Macrobenchmark scenarios PASS, 131/131 unit tests PASS, live S23 Notification Shade verified); **waiting for user review before committing and starting Phase 6 (visual polish & final release benchmark)**.
