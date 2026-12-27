@@ -59,12 +59,19 @@ val ObsidianMaterialShapes = Shapes(
     extraLarge = ObsidianRadius.ShapeLg
 )
 
+// Pre-allocated singleton token instances (zero allocation on recomposition)
+private val DefaultObsidianColorTokens = ObsidianColorSchemeTokens()
+private val DefaultObsidianTypographyTokens = ObsidianTypographyTokens()
+private val DefaultObsidianRadiusTokens = ObsidianRadiusTokens()
+private val DefaultObsidianSpacingTokens = ObsidianSpacingTokens()
+private val DefaultObsidianMetricsTokens = ObsidianMetricsTokens()
+
 // staticCompositionLocalOf: Sabit tasarım tokenları için sıfır abonelik (Zero State-Tracking) maliyeti
-private val LocalObsidianColors = staticCompositionLocalOf { ObsidianColorSchemeTokens() }
-private val LocalObsidianTypography = staticCompositionLocalOf { ObsidianTypographyTokens() }
-private val LocalObsidianRadius = staticCompositionLocalOf { ObsidianRadiusTokens() }
-private val LocalObsidianSpacing = staticCompositionLocalOf { ObsidianSpacingTokens() }
-private val LocalObsidianMetrics = staticCompositionLocalOf { ObsidianMetricsTokens() }
+private val LocalObsidianColors = staticCompositionLocalOf { DefaultObsidianColorTokens }
+private val LocalObsidianTypography = staticCompositionLocalOf { DefaultObsidianTypographyTokens }
+private val LocalObsidianRadius = staticCompositionLocalOf { DefaultObsidianRadiusTokens }
+private val LocalObsidianSpacing = staticCompositionLocalOf { DefaultObsidianSpacingTokens }
+private val LocalObsidianMetrics = staticCompositionLocalOf { DefaultObsidianMetricsTokens }
 
 /**
  * Obsidian Island System tasarım tokenlarına hızlı ve sıfır-maliyetli erişim noktası.
@@ -101,11 +108,11 @@ fun GADynamicIslandTheme(
     content: @Composable () -> Unit
 ) {
     CompositionLocalProvider(
-        LocalObsidianColors provides ObsidianColorSchemeTokens(),
-        LocalObsidianTypography provides ObsidianTypographyTokens(),
-        LocalObsidianRadius provides ObsidianRadiusTokens(),
-        LocalObsidianSpacing provides ObsidianSpacingTokens(),
-        LocalObsidianMetrics provides ObsidianMetricsTokens()
+        LocalObsidianColors provides DefaultObsidianColorTokens,
+        LocalObsidianTypography provides DefaultObsidianTypographyTokens,
+        LocalObsidianRadius provides DefaultObsidianRadiusTokens,
+        LocalObsidianSpacing provides DefaultObsidianSpacingTokens,
+        LocalObsidianMetrics provides DefaultObsidianMetricsTokens
     ) {
         MaterialTheme(
             colorScheme = ObsidianDarkColorScheme,

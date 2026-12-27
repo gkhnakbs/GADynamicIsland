@@ -3,6 +3,7 @@ package com.gkhnakbs.gadynamicisland.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 
 /**
  * Obsidian Island System — Renk Tokenları (DESIGN.md)
@@ -58,6 +59,22 @@ object ObsidianColors {
 
     /** Critical / Alert (#FF4757): Vivid Coral Red — Bağlantı kopması, reddetme, kritik kayıt */
     val AccentCoral = Color(0xFFFF4757)
+
+    // =========================================================================
+    // 2b. STITCH iOS DYNAMIC ISLAND CALL ACCENTS (01. Call & 07. Incoming Call)
+    // =========================================================================
+    val CallCompactGreen = Color(0xFF30D158)
+    val CallAcceptGreen = Color(0xFF34C759)
+    val CallDeclineRed = Color(0xFFFF3B30)
+    val CallAvatarPastelBlue = Color(0xFFA7D8E8)
+    val CallSpeakerInactiveBg = Color(0xFF2C2C2E)
+
+    // =========================================================================
+    // 2c. STITCH iOS DYNAMIC ISLAND CHARGE ACCENTS (04. Charge)
+    // =========================================================================
+    val ChargingGreen = Color(0xFF30D158)
+    val ChargingTileBg = Color(0x2930D158)
+    val ChargingTileGlow = Color(0x4030D158)
 
     // =========================================================================
     // 3. TYPOGRAPHY & MONOCHROME SCALES
@@ -145,6 +162,12 @@ object ObsidianColors {
     val ExpandedRimBorderBrush: Brush = Brush.verticalGradient(
         colors = listOf(ExpandedRimTop, ExpandedRimBottom)
     )
+
+    /** Stitch iOS Call Expanded kapsül için ince 1px beyaz/10 rim kontur fırçası */
+    val CallExpandedRimBorderBrush: Brush = SolidColor(SubtleWhite10)
+
+    /** Stitch iOS Charge Expanded kart için ince 1px beyaz/12 rim kontur fırçası */
+    val ChargingExpandedRimBorderBrush: Brush = SolidColor(Color(0x1FFFFFFF))
 }
 
 @Immutable

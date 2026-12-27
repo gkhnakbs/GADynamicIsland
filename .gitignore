@@ -13,3 +13,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Generated build & benchmark outputs
+**/build/
+*.perfetto-trace
+*-benchmarkData.json
+benchmark/outputs/
+benchmark_results/
+*.benchmark.log

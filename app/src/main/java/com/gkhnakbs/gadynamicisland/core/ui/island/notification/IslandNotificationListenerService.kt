@@ -31,6 +31,10 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
     private val serviceScope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default.limitedParallelism(1)
     )
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val callScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default.limitedParallelism(1)
+    )
     private val parser = RichNotificationParser()
     private var mediaControllerManager: IslandMediaControllerManager? = null
 
@@ -72,6 +76,7 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
                     processPostedNotification(sbn)
                 }
             }
+            reconcileActiveCallNotifications()
         }
     }
 
@@ -91,19 +96,27 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
         if (sbn.packageName == packageName) return
 
         val notification = sbn.notification ?: return
-        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
-        // Medya bildirimleri doğrudan IslandMediaControllerManager tarafından ele alınır
-        val template = notification.extras?.getString(Notification.EXTRA_TEMPLATE).orEmpty()
-        if (template.contains("MediaStyle")) return
-
         val key = sbn.key ?: return
         val extras = notification.extras ?: Bundle.EMPTY
-        val isCallNotification = parser.isIncomingCallNotification(notification, extras)
+        val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+
+        // Medya bildirimleri veya grup özetleri (FLAG_GROUP_SUMMARY) geldiğinde aynı key
+        // daha önce aktif bir arama/navigasyon/sayaç taşıyorduysa hayalet kalıntı bırakmadan temizle:
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0 ||
+            template.contains("MediaStyle")
+        ) {
+            evictPreviousSlotIfPresent(key)
+            return
+        }
+
+        val pkg = sbn.packageName.orEmpty()
+        val isCallNotification = parser.isIncomingCallNotification(notification, extras, pkg) ||
+            activeKeySlotMap[key] == PayloadSlot.CALL
         val isMessageOrOtpChannel = notification.category == Notification.CATEGORY_MESSAGE ||
             extras.containsKey(Notification.EXTRA_MESSAGES) ||
             notification.channelId?.contains("otp", ignoreCase = true) == true
         @Suppress("DEPRECATION")
-        val hasCustomMapRemoteViews = sbn.packageName in RichNotificationParser.NAVIGATION_PACKAGES &&
+        val hasCustomMapRemoteViews = pkg in RichNotificationParser.NAVIGATION_PACKAGES &&
             (notification.bigContentView != null || notification.contentView != null)
         if (!isCallNotification && !hasCustomMapRemoteViews && !isMessageOrOtpChannel) {
             val signature = computeContentSignature(notification)
@@ -116,8 +129,47 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
             signatureDebounceMap.remove(key)
         }
 
-        serviceScope.launch {
-            processPostedNotification(sbn)
+        if (isCallNotification) {
+            // Gelen ve sonlanan arama sinyalleri harita/sohbet kuyruğunu beklemeden ayrı callScope'ta işlenir
+            callScope.launch {
+                processPostedNotification(sbn)
+            }
+        } else {
+            serviceScope.launch {
+                processPostedNotification(sbn)
+            }
+        }
+    }
+
+    private fun evictPreviousSlotIfPresent(key: String) {
+        signatureDebounceMap.remove(key)
+        val previousSlot = activeKeySlotMap.remove(key) ?: return
+        val orchestrator = IslandServiceBridge.orchestrator
+        when (previousSlot) {
+            PayloadSlot.CALL -> {
+                callScope.launch {
+                    IslandServiceBridge.onCallNotificationRemoved(
+                        notificationKey = key,
+                        isSystemOffHook = false
+                    )
+                }
+            }
+            PayloadSlot.NAVIGATION -> {
+                if (!activeKeySlotMap.containsValue(PayloadSlot.NAVIGATION)) {
+                    orchestrator.updateNavigation(null)
+                }
+            }
+            PayloadSlot.TIMER -> {
+                if (!activeKeySlotMap.containsValue(PayloadSlot.TIMER)) {
+                    orchestrator.updateTimer(null)
+                }
+            }
+            PayloadSlot.DELIVERY -> {
+                if (!activeKeySlotMap.containsValue(PayloadSlot.DELIVERY)) {
+                    orchestrator.updateDelivery(null)
+                }
+            }
+            PayloadSlot.TRANSIENT -> Unit
         }
     }
 
@@ -129,28 +181,24 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
 
         when (slot) {
             PayloadSlot.CALL -> {
-                if (!activeKeySlotMap.containsValue(PayloadSlot.CALL)) {
-                    // Samsung One UI gibi sistemlerde arama yanıtlandığında önce Incoming_call bildirimi
-                    // silinip ~100ms sonra Ongoing_call bildirimi yayınlanır. Doğrudan Telephony kaynağı
-                    // (activeCellular) aktifse bildirim silinse bile çağrı korunur; yalnızca bildirim
-                    // tabanlı yedek akışta 1400ms el değiştirme (handoff) koruması uygulanır.
+                // Teams / WhatsApp gibi VoIP uygulamaları aynı anda birden fazla CALL key'i
+                // yayınlayabileceği için, her silinen CALL key'i activeVoipByKey'den temizlenmelidir.
+                // Yalnızca gerçek hücresel cevaplama el değiştirmesi (Incoming -> Ongoing) sırasında
+                // 1400ms koruma uygulanır.
+                callScope.launch {
                     val holdForTransition = IslandServiceBridge.isCallAnswerTransitionActive() &&
-                        parser.isSystemCallOffHook(applicationContext)
+                        parser.isSystemCellularCallOffHook(applicationContext)
                     IslandServiceBridge.onCallNotificationRemoved(
                         notificationKey = key,
                         isSystemOffHook = holdForTransition
                     )
                     if (holdForTransition) {
-                        serviceScope.launch {
-                            delay(1400L)
-                            if (!activeKeySlotMap.containsValue(PayloadSlot.CALL) &&
-                                !parser.isSystemCallOffHook(applicationContext)
-                            ) {
-                                IslandServiceBridge.onCallNotificationRemoved(
-                                    notificationKey = key,
-                                    isSystemOffHook = false
-                                )
-                            }
+                        delay(1400L)
+                        if (!parser.isSystemCellularCallOffHook(applicationContext)) {
+                            IslandServiceBridge.onCallNotificationRemoved(
+                                notificationKey = key,
+                                isSystemOffHook = false
+                            )
                         }
                     }
                 }
@@ -167,17 +215,15 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
         val orchestrator = IslandServiceBridge.orchestrator
         val parsed = parser.parse(applicationContext, sbn)
         if (parsed == null) {
-            // Harita uygulaması aktif rotayı bitirip aynı key ile statik "Hedefe ulaştınız" bildirimi
-            // yayınladığında eski rotanın adada takılı kalmasını önle:
+            // Harita uygulaması aktif rotayı bitirdiğinde veya Teams/Dialer aynı key üzerinde
+            // cevapsız/sonlanan arama özeti yayınladığında önceki kaydı anında temizle:
             val previousSlot = activeKeySlotMap.remove(key)
             when (previousSlot) {
                 PayloadSlot.CALL -> {
-                    if (!activeKeySlotMap.containsValue(PayloadSlot.CALL)) {
-                        IslandServiceBridge.onCallNotificationRemoved(
-                            notificationKey = key,
-                            isSystemOffHook = parser.isSystemCallOffHook(applicationContext)
-                        )
-                    }
+                    IslandServiceBridge.onCallNotificationRemoved(
+                        notificationKey = key,
+                        isSystemOffHook = false
+                    )
                 }
                 PayloadSlot.NAVIGATION -> {
                     if (!activeKeySlotMap.containsValue(PayloadSlot.NAVIGATION)) {
@@ -225,7 +271,7 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
             is IslandPayload.TransientSystemAlert -> {
                 activeKeySlotMap[key] = PayloadSlot.TRANSIENT
                 if (!parsed.copyableText.isNullOrBlank()) {
-                    IslandServiceBridge.postOtpAlertFromNotification(parsed)
+                    IslandServiceBridge.postOtpAlertFromNotification(parsed, applicationContext)
                 } else {
                     orchestrator.postTransientAlert(parsed)
                 }
@@ -266,6 +312,38 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
         return hash
     }
 
+    override fun reconcileActiveCallNotifications() {
+        callScope.launch {
+            val currentNotifications = runCatching { activeNotifications }.getOrNull() ?: return@launch
+            val liveCallKeys = HashSet<String>(currentNotifications.size)
+            for (sbn in currentNotifications) {
+                if (sbn.packageName == packageName) continue
+                val n = sbn.notification ?: continue
+                if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
+                val extras = n.extras ?: Bundle.EMPTY
+                val pkg = sbn.packageName.orEmpty()
+                if (!parser.isIncomingCallNotification(n, extras, pkg)) continue
+                val parsed = parser.parse(applicationContext, sbn)
+                if (parsed is IslandPayload.IncomingCall) {
+                    val k = sbn.key ?: "${pkg}_${sbn.id}"
+                    liveCallKeys.add(k)
+                    activeKeySlotMap[k] = PayloadSlot.CALL
+                }
+            }
+            val mapIter = activeKeySlotMap.entries.iterator()
+            while (mapIter.hasNext()) {
+                val entry = mapIter.next()
+                if (entry.value == PayloadSlot.CALL && entry.key !in liveCallKeys) {
+                    mapIter.remove()
+                }
+            }
+            IslandServiceBridge.reconcileLiveCallNotificationKeys(
+                context = applicationContext,
+                liveValidCallKeys = liveCallKeys
+            )
+        }
+    }
+
     @Suppress("DEPRECATION")
     override fun triggerActiveCallSpeakerAction(callId: String?): Boolean {
         val currentNotifications = runCatching { activeNotifications }.getOrNull().orEmpty()
@@ -275,7 +353,7 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
         val callCandidates = currentNotifications
             .filter { sbn ->
                 val n = sbn.notification ?: return@filter false
-                parser.isIncomingCallNotification(n, n.extras ?: Bundle.EMPTY)
+                parser.isIncomingCallNotification(n, n.extras ?: Bundle.EMPTY, sbn.packageName.orEmpty())
             }
             .sortedByDescending { sbn ->
                 sbn.key == callId || (activeNotifKey != null && sbn.key == activeNotifKey)
@@ -346,6 +424,7 @@ class IslandNotificationListenerService : NotificationListenerService(), CallNot
         IslandServiceBridge.bindCallNotificationActions(null)
         mediaControllerManager?.destroy()
         mediaControllerManager = null
+        callScope.cancel()
         serviceScope.cancel()
     }
 }

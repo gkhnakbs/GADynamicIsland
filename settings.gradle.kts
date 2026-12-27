@@ -24,3 +24,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "GADynamicIsland"
 include(":app")
+include(":benchmark")

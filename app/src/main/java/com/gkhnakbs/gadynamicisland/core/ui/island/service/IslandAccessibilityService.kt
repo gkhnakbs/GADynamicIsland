@@ -7,14 +7,23 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Rect
 import android.graphics.RenderEffect
 import android.graphics.Shader
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
 import android.view.MotionEvent
+import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
@@ -43,9 +52,12 @@ import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.HardwareTelemetryMan
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.WindowBoundsProfile
 import com.gkhnakbs.gadynamicisland.core.ui.island.shelf.ShelfStorageManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.DynamicIslandHost
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandCompactContent
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandMotionTuning
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.MotionTuningConfig
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.ObsidianSymbol
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.ObsidianSymbolGlyph
 import com.gkhnakbs.gadynamicisland.ui.theme.GADynamicIslandTheme
@@ -72,9 +84,19 @@ class IslandAccessibilityService : AccessibilityService() {
     private lateinit var lifecycleOwner: OverlayLifecycleOwner
     private lateinit var windowController: IslandWindowController
     private lateinit var composeView: IslandOverlayComposeView
+    private val tempWindowBounds = Rect()
+    private var animatorScaleObserver: ContentObserver? = null
     private lateinit var shelfStorageManager: ShelfStorageManager
     private lateinit var hardwareTelemetryManager: HardwareTelemetryManager
+    private var powerManager: PowerManager? = null
     private var lastSelectionPulseRealtimeMs: Long = 0L
+
+    private data class WindowApplySnapshot(
+        val profile: WindowBoundsProfile,
+        val needsKeyboard: Boolean,
+        val isUntouchable: Boolean,
+        val isCriticalRingingCall: Boolean
+    )
 
     // Orkestratör referansı doğrudan IslandServiceBridge singleton üzerinden alınır
     val orchestrator: IslandEventOrchestrator = IslandServiceBridge.orchestrator
@@ -85,10 +107,16 @@ class IslandAccessibilityService : AccessibilityService() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     // Ekran kapandığı an Recomposer ve FrameClock'u tamamen uyut (%0 Pil)
+                    val s = orchestrator.uiState.value
+                    if (s is IslandUiState.Hidden || s is IslandUiState.Idle) {
+                        orchestrator.onVisualTransitionSettled()
+                    }
                     lifecycleOwner.setScreenInteractive(false)
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     lifecycleOwner.setScreenInteractive(true)
+                    IslandServiceBridge.ensureNotificationListenerReboundIfPermitted(applicationContext)
+                    IslandServiceBridge.requestActiveCallReconciliation(applicationContext)
                 }
             }
         }
@@ -98,11 +126,12 @@ class IslandAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
 
         val wm = getSystemService(WindowManager::class.java)
-        val powerManager = getSystemService(PowerManager::class.java)
+        val pm = getSystemService(PowerManager::class.java)
+        powerManager = pm
 
         lifecycleOwner = OverlayLifecycleOwner().apply {
             onCreate()
-            setScreenInteractive(powerManager?.isInteractive != false)
+            setScreenInteractive(pm?.isInteractive != false)
         }
         windowController = IslandWindowController(this, wm)
         shelfStorageManager = ShelfStorageManager(
@@ -119,7 +148,8 @@ class IslandAccessibilityService : AccessibilityService() {
         IslandServiceBridge.bindTorchControlActions(hardwareTelemetryManager.torchController)
         IslandServiceBridge.bindTelephonyControlActions(hardwareTelemetryManager)
 
-        // İlk açılışta yatay ekran kontrolü
+        // İlk açılışta tercih ve yatay ekran kontrolü
+        IslandServiceBridge.initPreferences(applicationContext)
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         orchestrator.setSystemForceHidden(isLandscape)
 
@@ -145,7 +175,7 @@ class IslandAccessibilityService : AccessibilityService() {
         }
 
         val isWarmupActiveState = mutableStateOf(
-            powerManager?.isInteractive != false &&
+            pm?.isInteractive != false &&
                 !isLandscape &&
                 orchestrator.uiState.value is IslandUiState.Hidden
         )
@@ -203,6 +233,11 @@ class IslandAccessibilityService : AccessibilityService() {
         }
 
         windowController.attachView(composeView)
+        orchestrator.setRendererAttached(true)
+        evaluateFullscreenFromWindows()
+        com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.overlayViewRef =
+            java.lang.ref.WeakReference(composeView)
+        com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.overlayAttached.value = true
         if (isWarmupActiveState.value) {
             windowController.beginInvisibleWarmupPass(composeView, lifecycleOwner)
         }
@@ -210,6 +245,7 @@ class IslandAccessibilityService : AccessibilityService() {
         observeWindowProfileChanges()
         observeCalibrationOffsets()
         registerScreenPowerReceiver()
+        registerAnimatorScaleObserver()
 
         IslandServiceBridge.setServiceConnected(true)
     }
@@ -223,16 +259,30 @@ class IslandAccessibilityService : AccessibilityService() {
                 val needsKeyboard = (state as? IslandUiState.Expanded)
                     ?.requiresKeyboardFocus == true
                 val isUntouchable = state is IslandUiState.Hidden
-                Triple(profile, needsKeyboard, isUntouchable)
+                val callPayload = (state as? IslandUiState.Expanded)?.payload as? IslandPayload.IncomingCall
+                    ?: (state as? IslandUiState.Compact)?.payload as? IslandPayload.IncomingCall
+                val isCriticalRingingCall = callPayload != null && !callPayload.isOngoing
+                WindowApplySnapshot(
+                    profile = profile,
+                    needsKeyboard = needsKeyboard,
+                    isUntouchable = isUntouchable,
+                    isCriticalRingingCall = isCriticalRingingCall
+                )
             }
                 .distinctUntilChanged()
-                .collect { (profile, needsKeyboard, isUntouchable) ->
+                .collect { snapshot ->
+                    lifecycleOwner.setCriticalWakeOverride(snapshot.isCriticalRingingCall)
+                    if (snapshot.profile != WindowBoundsProfile.ZERO_HIDDEN &&
+                        powerManager?.isInteractive == true
+                    ) {
+                        lifecycleOwner.setScreenInteractive(true)
+                    }
                     windowController.applyBoundsProfile(
                         composeView = composeView,
                         lifecycleOwner = lifecycleOwner,
-                        profile = profile,
-                        requiresKeyboardFocus = needsKeyboard,
-                        isUntouchable = isUntouchable
+                        profile = snapshot.profile,
+                        requiresKeyboardFocus = snapshot.needsKeyboard,
+                        isUntouchable = snapshot.isUntouchable
                     )
                 }
         }
@@ -265,7 +315,10 @@ class IslandAccessibilityService : AccessibilityService() {
         val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
         orchestrator.setSystemForceHidden(isLandscape)
         if (!isLandscape && ::composeView.isInitialized) {
-            composeView.post { windowController.detectDisplayCutout(composeView) }
+            composeView.post {
+                windowController.detectDisplayCutout(composeView)
+                evaluateFullscreenFromWindows()
+            }
         }
     }
 
@@ -283,17 +336,89 @@ class IslandAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Yazı ve fotoğraf kopyalama (pano yakalama) mekanizması şimdilik devre dışı bırakıldı.
+        val count = com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.accessibilityEventsReceived.incrementAndGet()
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            evaluateFullscreenFromWindows()
+        }
+        if (Log.isLoggable("ISLAND_A11Y_IPC", Log.DEBUG)) {
+            Log.d("ISLAND_A11Y_IPC", "type=${event?.eventType} pkg=${event?.packageName} count=$count")
+        }
+    }
+
+    private fun evaluateFullscreenFromWindows() {
+        val activeWindows = runCatching { windows }.getOrNull() ?: return
+        val metrics = resources.displayMetrics
+        val displayW = metrics.widthPixels
+        val displayH = metrics.heightPixels
+        if (displayW <= 0 || displayH <= 0) return
+
+        val wm = getSystemService(WindowManager::class.java)
+        val statusBarH = runCatching {
+            wm?.maximumWindowMetrics?.windowInsets
+                ?.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())?.top
+        }.getOrNull()?.takeIf { it > 0 } ?: (metrics.density * 36f).toInt().coerceAtLeast(1)
+
+        var hasTopStatusBarWindow = false
+        var hasFullHeightAppCoveringTop = false
+        val rect = tempWindowBounds
+        for (i in 0 until activeWindows.size) {
+            val w = activeWindows[i]
+            w.getBoundsInScreen(rect)
+            when (w.type) {
+                AccessibilityWindowInfo.TYPE_SYSTEM -> {
+                    if (rect.top == 0 && rect.bottom in 1..(statusBarH * 2) && rect.width() >= displayW / 2) {
+                        hasTopStatusBarWindow = true
+                    }
+                }
+                AccessibilityWindowInfo.TYPE_APPLICATION -> {
+                    if (rect.top == 0 && rect.bottom >= displayH - statusBarH) {
+                        hasFullHeightAppCoveringTop = true
+                    }
+                }
+            }
+        }
+        orchestrator.setFullscreenHidden(!hasTopStatusBarWindow && hasFullHeightAppCoveringTop)
+    }
+
+    private fun registerAnimatorScaleObserver() {
+        syncAnimatorDurationScale()
+        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE) ?: return
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                syncAnimatorDurationScale()
+            }
+        }
+        runCatching {
+            contentResolver.registerContentObserver(uri, false, observer)
+            animatorScaleObserver = observer
+        }
+    }
+
+    private fun unregisterAnimatorScaleObserver() {
+        val observer = animatorScaleObserver ?: return
+        animatorScaleObserver = null
+        runCatching { contentResolver.unregisterContentObserver(observer) }
+    }
+
+    private fun syncAnimatorDurationScale() {
+        val scale = runCatching {
+            Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }.getOrDefault(1f)
+        IslandMotionTuning.setReduceMotionEnabled(MotionTuningConfig.isReduceMotionScale(scale))
     }
 
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        orchestrator.setRendererAttached(false)
         IslandServiceBridge.setServiceConnected(false)
+        com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.overlayAttached.value = false
+        com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics.overlayViewRef = null
         IslandServiceBridge.bindShelfControlActions(null)
         IslandServiceBridge.bindTorchControlActions(null)
         IslandServiceBridge.bindTelephonyControlActions(null)
         super.onDestroy()
+        unregisterAnimatorScaleObserver()
         runCatching { unregisterReceiver(screenPowerReceiver) }
         if (::hardwareTelemetryManager.isInitialized) {
             hardwareTelemetryManager.destroy()

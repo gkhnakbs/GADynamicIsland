@@ -39,12 +39,14 @@ class PhoneStateReceiver : BroadcastReceiver() {
         val phoneNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+        val subscriptionId = DirectCallSessionArbiter.extractSubscriptionId(intent)
 
         IslandServiceBridge.onDirectTelephonyCallState(
             context = context.applicationContext ?: context,
             callState = callState,
             rawPhoneNumber = phoneNumber,
-            isInitialCallback = false
+            isInitialCallback = false,
+            subscriptionId = subscriptionId
         )
     }
 }

@@ -27,6 +27,7 @@ class OverlayLifecycleOwner : LifecycleOwner, ViewModelStoreOwner, SavedStateReg
 
     private var requestedState: Lifecycle.State = Lifecycle.State.INITIALIZED
     private var isScreenInteractive: Boolean = true
+    private var criticalWakeOverride: Boolean = false
 
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
@@ -65,13 +66,23 @@ class OverlayLifecycleOwner : LifecycleOwner, ViewModelStoreOwner, SavedStateReg
         syncEffectiveLifecycleState()
     }
 
+    /**
+     * Gelen çalan arama gibi kritik olaylarda ekran açılma yayını (ACTION_SCREEN_ON)
+     * gecikse dahi Compose yaşam döngüsünü anında RESUMED durumuna geçirir.
+     */
+    fun setCriticalWakeOverride(active: Boolean) {
+        if (criticalWakeOverride == active) return
+        criticalWakeOverride = active
+        syncEffectiveLifecycleState()
+    }
+
     private fun syncEffectiveLifecycleState() {
         if (lifecycleRegistry.currentState == Lifecycle.State.DESTROYED) return
-        val targetState = if (!isScreenInteractive && requestedState.isAtLeast(Lifecycle.State.STARTED)) {
-            Lifecycle.State.CREATED
-        } else {
-            requestedState
-        }
+        val targetState = resolveEffectiveState(
+            requestedState = requestedState,
+            isScreenInteractive = isScreenInteractive,
+            criticalWakeOverride = criticalWakeOverride
+        )
         if (lifecycleRegistry.currentState != targetState) {
             lifecycleRegistry.currentState = targetState
         }
@@ -88,5 +99,20 @@ class OverlayLifecycleOwner : LifecycleOwner, ViewModelStoreOwner, SavedStateReg
         view.setViewTreeLifecycleOwner(this)
         view.setViewTreeViewModelStoreOwner(this)
         view.setViewTreeSavedStateRegistryOwner(this)
+    }
+
+    companion object {
+        internal fun resolveEffectiveState(
+            requestedState: Lifecycle.State,
+            isScreenInteractive: Boolean,
+            criticalWakeOverride: Boolean
+        ): Lifecycle.State {
+            val effectivelyInteractive = isScreenInteractive || criticalWakeOverride
+            return if (!effectivelyInteractive && requestedState.isAtLeast(Lifecycle.State.STARTED)) {
+                Lifecycle.State.CREATED
+            } else {
+                requestedState
+            }
+        }
     }
 }

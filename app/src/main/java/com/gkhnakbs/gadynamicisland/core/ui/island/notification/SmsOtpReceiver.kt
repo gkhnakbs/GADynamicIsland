@@ -56,7 +56,9 @@ class SmsOtpReceiver : BroadcastReceiver() {
 
         IslandServiceBridge.postOtpAlertFromDirectSms(
             otpCode = otpCode,
-            senderTitle = senderLabel
+            senderTitle = senderLabel,
+            context = context.applicationContext ?: context,
+            rawOriginatingAddress = rawOriginatingAddress
         )
     }
 
@@ -67,6 +69,63 @@ class SmsOtpReceiver : BroadcastReceiver() {
         private val COLON_BRAND_PREFIX_REGEX = Regex(
             """^\s*([A-Za-zÇĞİÖŞÜçğıöşü][A-Za-zÇĞİÖŞÜçğıöşü0-9 .&-]{1,20})\s*:\s+"""
         )
+        private val LEADING_OTP_BRAND_REGEX = Regex(
+            """^\s*(?:<#>\s*)?([A-Za-zÇĞİÖŞÜçğıöşü][A-Za-zÇĞİÖŞÜçğıöşü0-9.&'-]{1,22}(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü0-9.&'-]{1,18}){0,2}?)\s+(?:doğrulama|dogrulama|onay|giriş|giris|güvenlik|guvenlik|mobil\s+giriş|mobil\s+giris|kodunuz\w*|şifreniz\w*|sifreniz\w*|parolanız\w*|parolaniz\w*|verification\s+code|login\s+code|security\s+code|one[\s-]?time|otp\b|için\s+(?:geçici\s+)?(?:pin|şifre|sifre|kod))""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ENGLISH_IS_YOUR_BRAND_REGEX = Regex(
+            """\bis\s+your\s+([A-Za-z0-9][A-Za-z0-9 .&'-]{1,20}?)\s+(?:account\s+)?(?:verification|security|login|one[\s-]?time)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ENGLISH_YOUR_ACCOUNT_BRAND_REGEX = Regex(
+            """^\s*Your\s+([A-Za-z0-9][A-Za-z0-9 .&'-]{1,20}?)\s+(?:account\s+)?(?:verification|security|login|one[\s-]?time)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val GENERIC_BRAND_STOPWORDS = setOf(
+            "bu", "tek", "gecici", "yeni", "mobil", "uygulama", "hesap", "hesabiniz",
+            "islem", "isleminiz", "dogrulama", "onay", "giris", "guvenlik", "kod",
+            "kodu", "kodunuz", "kodunuzu", "sifre", "sifreniz", "parola", "parolaniz",
+            "otp", "pin", "code", "verification", "login", "security", "your", "the",
+            "use", "enter", "please", "lutfen", "sayin", "degerli", "musterimiz",
+            "mesaj", "mesajlar", "messages", "sms", "yeni mesaj"
+        )
+
+        /**
+         * SMS gövdesindeki kurum/uygulama adını ayıklar (ör. `[Ziraat Bankası]`,
+         * `"Instagram doğrulama kodunuz..."`, `"Your Microsoft account one-time..."`).
+         */
+        internal fun extractBrandFromBody(body: String): String? {
+            val trimmed = body.trim()
+            if (trimmed.isEmpty()) return null
+
+            val bracketBrand = BRACKETED_BRAND_PREFIX_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
+            if (isValidExtractedBrand(bracketBrand)) return bracketBrand!!
+
+            val colonBrand = COLON_BRAND_PREFIX_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
+            if (isValidExtractedBrand(colonBrand)) return colonBrand!!
+
+            val leadingBrand = LEADING_OTP_BRAND_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
+            if (isValidExtractedBrand(leadingBrand)) return leadingBrand!!
+
+            val isYourBrand = ENGLISH_IS_YOUR_BRAND_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
+            if (isValidExtractedBrand(isYourBrand)) return isYourBrand!!
+
+            val yourAccountBrand = ENGLISH_YOUR_ACCOUNT_BRAND_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
+            if (isValidExtractedBrand(yourAccountBrand)) return yourAccountBrand!!
+
+            return null
+        }
+
+        private fun isValidExtractedBrand(raw: String?): Boolean {
+            val clean = raw?.trim()?.trimEnd('.', ',', ':', ';', '-', '!') ?: return false
+            if (clean.length !in 2..24) return false
+            if (!clean.any { it.isLetter() }) return false
+            val words = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (words.isEmpty() || words.size > 3) return false
+            val fullNorm = RichNotificationParser.normalizeAsciiTr(clean)
+            if (fullNorm in GENERIC_BRAND_STOPWORDS) return false
+            return words.none { RichNotificationParser.normalizeAsciiTr(it) in GENERIC_BRAND_STOPWORDS }
+        }
 
         /**
          * Alfanümerik SMS başlıklarını ("GARANTI", "EDEVLET", "TRENDYOL") doğrudan korur;
@@ -79,23 +138,7 @@ class SmsOtpReceiver : BroadcastReceiver() {
                 return cleanAddr
             }
 
-            val bracketBrand = BRACKETED_BRAND_PREFIX_REGEX.find(body)?.groupValues?.getOrNull(1)?.trim()
-            if (!bracketBrand.isNullOrEmpty() && bracketBrand.any { it.isLetter() }) {
-                return bracketBrand
-            }
-
-            val colonBrand = COLON_BRAND_PREFIX_REGEX.find(body)?.groupValues?.getOrNull(1)?.trim()
-            if (!colonBrand.isNullOrEmpty() &&
-                colonBrand.any { it.isLetter() } &&
-                !colonBrand.contains("kod", ignoreCase = true) &&
-                !colonBrand.contains("sifre", ignoreCase = true) &&
-                !colonBrand.contains("şifre", ignoreCase = true) &&
-                !colonBrand.contains("code", ignoreCase = true) &&
-                !colonBrand.contains("otp", ignoreCase = true) &&
-                !colonBrand.contains("pin", ignoreCase = true)
-            ) {
-                return colonBrand
-            }
+            extractBrandFromBody(body)?.let { return it }
 
             return cleanAddr.ifEmpty { "SMS" }
         }

@@ -152,6 +152,113 @@ object ObsidianTypography {
     val TitleLg = HeadlineMdTabular
     val TitleMd = HeadlineSm
     val MicroBadge9 = LabelSmTabular
+
+    // Stitch "iOS Dynamic Island States" (01. Call & 07. Incoming Call) pre-allocated call styles
+    val CallCallerNameExpanded = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 15.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = 19.sp,
+        letterSpacing = (-0.01).em,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val CallDurationExpandedTabular = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = 15.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val CallCompactLabelTabular = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 15.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val CallAvatarInitialsExpanded = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 18.sp,
+        letterSpacing = 0.sp,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val CallAvatarInitialsCompact = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 12.sp,
+        letterSpacing = 0.sp,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    // Stitch "iOS Dynamic Island States" (04. Charge) pre-allocated charging styles
+    val ChargingCompactLabel = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = 15.sp,
+        letterSpacing = 0.sp,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val ChargingCompactPercentTabular = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 15.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val ChargingExpandedTitle = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 18.sp,
+        letterSpacing = (-0.01).em,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val ChargingExpandedSubtitleTabular = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Normal,
+        lineHeight = 16.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
+
+    val ChargingExpandedPercentTabular = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontSize = 30.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 34.sp,
+        letterSpacing = (-0.025).em,
+        fontFeatureSettings = FONT_FEATURE_TABULAR_NUMS,
+        platformStyle = ObsidianPlatformTextStyle,
+        lineHeightStyle = ObsidianLineHeightStyle
+    )
 }
 
 @Immutable

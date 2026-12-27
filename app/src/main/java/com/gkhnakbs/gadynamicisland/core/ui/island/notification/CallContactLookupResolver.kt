@@ -10,6 +10,7 @@ import android.util.LruCache
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.core.content.ContextCompat
+import java.util.Locale
 
 @Immutable
 data class CallContactInfo(
@@ -31,6 +32,12 @@ class CallContactLookupResolver {
     private val contactCache by lazy { LruCache<String, CallContactInfo>(CONTACT_CACHE_MAX_ENTRIES) }
     private val negativeCache by lazy { LruCache<String, Boolean>(NEGATIVE_CACHE_MAX_ENTRIES) }
     private val iconCache by lazy { NotificationIconCache(maxEntries = CONTACT_CACHE_MAX_ENTRIES) }
+
+    fun getCachedContact(rawPhoneNumber: String): CallContactInfo? {
+        val lookupKey = normalizePhoneLookupKey(rawPhoneNumber.trim())
+        if (lookupKey.isEmpty()) return null
+        return synchronized(contactCache) { contactCache.get(lookupKey) }
+    }
 
     fun resolveContact(context: Context, rawPhoneNumber: String): CallContactInfo? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) !=
@@ -55,6 +62,8 @@ class CallContactLookupResolver {
             Uri.encode(cleanNumber)
         )
         val projection = arrayOf(
+            ContactsContract.PhoneLookup._ID,
+            ContactsContract.PhoneLookup.LOOKUP_KEY,
             ContactsContract.PhoneLookup.DISPLAY_NAME,
             ContactsContract.PhoneLookup.PHOTO_THUMBNAIL_URI,
             ContactsContract.PhoneLookup.PHOTO_URI
@@ -63,6 +72,8 @@ class CallContactLookupResolver {
         val resolved = runCatching {
             context.contentResolver.query(lookupUri, projection, null, null, null)?.use { cursor ->
                 if (!cursor.moveToFirst()) return@use null
+                val idIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup._ID)
+                val keyIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.LOOKUP_KEY)
                 val nameIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.DISPLAY_NAME)
                 val thumbIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.PHOTO_THUMBNAIL_URI)
                 val photoIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.PHOTO_URI)
@@ -70,31 +81,20 @@ class CallContactLookupResolver {
                 val displayName = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
                 if (displayName.isEmpty()) return@use null
 
+                val contactId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
+                val contactLookupKey = if (keyIdx >= 0) cursor.getString(keyIdx) else null
                 val photoUriString = when {
                     thumbIdx >= 0 && !cursor.getString(thumbIdx).isNullOrBlank() -> cursor.getString(thumbIdx)
                     photoIdx >= 0 && !cursor.getString(photoIdx).isNullOrBlank() -> cursor.getString(photoIdx)
                     else -> null
                 }
 
-                val avatarBitmap = if (photoUriString != null) {
-                    runCatching {
-                        context.contentResolver.openInputStream(Uri.parse(photoUriString))?.use { stream ->
-                            BitmapFactory.decodeStream(stream)
-                        }
-                    }.getOrNull()
-                } else {
-                    null
-                }
-
-                val avatarImage = if (avatarBitmap != null) {
-                    iconCache.getOrLoadFromBitmap(
-                        packageName = "contacts",
-                        rawBitmap = avatarBitmap,
-                        targetSizePx = CONTACT_AVATAR_SIZE_PX
-                    )
-                } else {
-                    null
-                }
+                val avatarImage = decodeContactAvatar(
+                    context = context,
+                    photoUriString = photoUriString,
+                    contactId = contactId,
+                    contactLookupKey = contactLookupKey
+                )
 
                 CallContactInfo(
                     displayName = displayName,
@@ -113,6 +113,141 @@ class CallContactLookupResolver {
             }
         }
         return resolved
+    }
+
+    fun resolveContactByDisplayName(context: Context, rawDisplayName: String): CallContactInfo? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+
+        val cleanName = rawDisplayName.trim()
+        if (cleanName.length < 2 || !cleanName.any { it.isLetter() }) return null
+        val cacheKey = "name:${cleanName.lowercase(Locale.ROOT)}"
+
+        synchronized(contactCache) {
+            contactCache.get(cacheKey)?.let { return it }
+        }
+        synchronized(negativeCache) {
+            if (negativeCache.get(cacheKey) == true) return null
+        }
+
+        val filterUri = Uri.withAppendedPath(
+            ContactsContract.Contacts.CONTENT_FILTER_URI,
+            Uri.encode(cleanName)
+        )
+        val projection = arrayOf(
+            ContactsContract.Contacts._ID,
+            ContactsContract.Contacts.LOOKUP_KEY,
+            ContactsContract.Contacts.DISPLAY_NAME,
+            ContactsContract.Contacts.PHOTO_THUMBNAIL_URI,
+            ContactsContract.Contacts.PHOTO_URI
+        )
+
+        val resolved = runCatching {
+            context.contentResolver.query(filterUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.Contacts._ID)
+                val keyIdx = cursor.getColumnIndex(ContactsContract.Contacts.LOOKUP_KEY)
+                val nameIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME)
+                val thumbIdx = cursor.getColumnIndex(ContactsContract.Contacts.PHOTO_THUMBNAIL_URI)
+                val photoIdx = cursor.getColumnIndex(ContactsContract.Contacts.PHOTO_URI)
+
+                var candidateCount = 0
+                var matchedId = -1L
+                var matchedLookupKey: String? = null
+                var matchedName = ""
+                var matchedPhotoUri: String? = null
+
+                while (cursor.moveToNext()) {
+                    val rowName = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
+                    if (rowName.isEmpty()) continue
+                    candidateCount++
+
+                    val rowId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
+                    val rowLookup = if (keyIdx >= 0) cursor.getString(keyIdx) else null
+                    val rowPhoto = when {
+                        thumbIdx >= 0 && !cursor.getString(thumbIdx).isNullOrBlank() -> cursor.getString(thumbIdx)
+                        photoIdx >= 0 && !cursor.getString(photoIdx).isNullOrBlank() -> cursor.getString(photoIdx)
+                        else -> null
+                    }
+
+                    if (rowName.equals(cleanName, ignoreCase = true)) {
+                        matchedId = rowId
+                        matchedLookupKey = rowLookup
+                        matchedName = rowName
+                        matchedPhotoUri = rowPhoto
+                        break
+                    } else if (candidateCount == 1 && rowName.startsWith(cleanName, ignoreCase = true)) {
+                        matchedId = rowId
+                        matchedLookupKey = rowLookup
+                        matchedName = rowName
+                        matchedPhotoUri = rowPhoto
+                    } else if (candidateCount > 1) {
+                        matchedName = ""
+                    }
+                }
+
+                if (matchedName.isEmpty()) return@use null
+                val avatarImage = decodeContactAvatar(
+                    context = context,
+                    photoUriString = matchedPhotoUri,
+                    contactId = matchedId,
+                    contactLookupKey = matchedLookupKey
+                )
+                CallContactInfo(
+                    displayName = matchedName,
+                    avatar = avatarImage
+                )
+            }
+        }.getOrNull()
+
+        if (resolved != null) {
+            synchronized(contactCache) {
+                contactCache.put(cacheKey, resolved)
+            }
+        } else {
+            synchronized(negativeCache) {
+                negativeCache.put(cacheKey, true)
+            }
+        }
+        return resolved
+    }
+
+    private fun decodeContactAvatar(
+        context: Context,
+        photoUriString: String?,
+        contactId: Long,
+        contactLookupKey: String?
+    ): ImageBitmap? {
+        val rawBitmap = if (photoUriString != null) {
+            runCatching {
+                context.contentResolver.openInputStream(Uri.parse(photoUriString))?.use { stream ->
+                    BitmapFactory.decodeStream(stream)
+                }
+            }.getOrNull()
+        } else {
+            null
+        } ?: if (contactId > 0L && !contactLookupKey.isNullOrBlank()) {
+            runCatching {
+                val contactUri = ContactsContract.Contacts.getLookupUri(contactId, contactLookupKey)
+                ContactsContract.Contacts.openContactPhotoInputStream(
+                    context.contentResolver,
+                    contactUri,
+                    true
+                )?.use { stream ->
+                    BitmapFactory.decodeStream(stream)
+                }
+            }.getOrNull()
+        } else {
+            null
+        } ?: return null
+
+        return iconCache.getOrLoadFromBitmap(
+            packageName = "contacts",
+            rawBitmap = rawBitmap,
+            targetSizePx = CONTACT_AVATAR_SIZE_PX
+        )
     }
 
     fun clear() {

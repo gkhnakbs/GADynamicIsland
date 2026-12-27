@@ -651,13 +651,13 @@ class IslandEventOrchestratorTest {
 
     @Test
     fun `IslandTransitionKinematics computes liquid droplet merge and detach progress`() {
-        // Fully merged inside primary pill (-36dp gap) -> progress = 0f, icon alpha = 0f
-        assertEquals(0f, IslandTransitionKinematics.computeDropletDetachFraction(-36f), 0.001f)
-        assertEquals(0f, IslandTransitionKinematics.computeDropletContentAlpha(-36f), 0.001f)
+        // Fully merged inside primary pill -> progress = 0f, icon alpha = 0f
+        assertEquals(0f, IslandTransitionKinematics.computeDropletDetachFraction(IslandTransitionKinematics.SPLIT_MERGED_GAP_DP), 0.001f)
+        assertEquals(0f, IslandTransitionKinematics.computeDropletContentAlpha(IslandTransitionKinematics.SPLIT_MERGED_GAP_DP), 0.001f)
 
-        // Fully detached (+10dp gap) -> progress = 1f, icon alpha = 1f, scale = 1f
-        assertEquals(1f, IslandTransitionKinematics.computeDropletDetachFraction(10f), 0.001f)
-        assertEquals(1f, IslandTransitionKinematics.computeDropletContentAlpha(10f), 0.001f)
-        assertEquals(1f, IslandTransitionKinematics.computeDropletContentScale(10f), 0.001f)
+        // Fully detached (8dp spec gap) -> progress = 1f, icon alpha = 1f, scale = 1f
+        assertEquals(1f, IslandTransitionKinematics.computeDropletDetachFraction(IslandTransitionKinematics.SPLIT_DETACHED_GAP_DP), 0.001f)
+        assertEquals(1f, IslandTransitionKinematics.computeDropletContentAlpha(IslandTransitionKinematics.SPLIT_DETACHED_GAP_DP), 0.001f)
+        assertEquals(1f, IslandTransitionKinematics.computeDropletContentScale(IslandTransitionKinematics.SPLIT_DETACHED_GAP_DP), 0.001f)
     }
 }

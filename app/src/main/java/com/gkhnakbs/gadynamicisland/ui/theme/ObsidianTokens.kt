@@ -83,28 +83,43 @@ object ObsidianSpacing {
  * DESIGN.md "## Components" bölümündeki milimetrik ada bileşen ölçüleri.
  */
 object ObsidianMetrics {
-    // 1. Pill Shell (The Island Base — Stitch Spec: 172 × 36dp)
-    val CompactHeight: Dp = 36.dp
-    val CompactMinWidth: Dp = 120.dp
-    val CompactWidth: Dp = 172.dp
-    val CompactPaddingHorizontal: Dp = 10.dp
+    // 0. Idle Pill (Phase 2 spec: ~126 × 37dp starting value adapted to cutout/status bar; 0 frames/wakeups when idle)
+    val IdleBaseWidth: Dp = 126.dp
+    val IdleMinWidth: Dp = 96.dp
+    val IdleMaxWidth: Dp = 136.dp
+    val IdleBaseHeight: Dp = 37.dp
+
+    // 1. Pill Shell (Phase 2 spec: ~230dp compact width on 4dp grid)
+    val CompactHeight: Dp = 37.dp
+    val CompactMinWidth: Dp = 176.dp
+    val CompactMaxWidth: Dp = 236.dp
+    val CompactWidth: Dp = 228.dp
+    val CompactPaddingHorizontal: Dp = 12.dp
     val CompactPaddingVertical: Dp = 4.dp
 
-    // 2. Minimal Dual (Split Metaball — Stitch Spec: 236 × 36dp = 172 + 10 + 36 + padding)
-    val SplitTotalWidth: Dp = 218.dp
-    val SplitSpecContainerWidth: Dp = 236.dp
-    val SplitBubbleSize: Dp = 36.dp
-    val SplitGap: Dp = 10.dp
+    // 2. Minimal Dual (Phase 2 spec: main pill + detached 37dp circle, 8dp gap)
+    val SplitTotalWidth: Dp = 273.dp
+    val SplitSpecContainerWidth: Dp = 273.dp
+    val SplitBubbleSize: Dp = 37.dp
+    val SplitGap: Dp = 8.dp
 
     // 2b. Sensor Wrap & Hardware Privacy (Stitch Spec: 68 × 36dp)
     val SensorWrapWidth: Dp = 68.dp
     val SensorWrapHeight: Dp = 36.dp
 
-    // 3. Expanded Heads-Up Card (Stitch Spec: 364dp width, 32dp radius; üst kamera/statusBar boşluğu WindowInsets.statusBarsPadding ile dinamik eklenir)
-    val ExpandedWidth: Dp = 364.dp
-    val ExpandedHeight: Dp = 176.dp
-    val ExpandedCornerRadius: Dp = 32.dp
+    // 3. Expanded Heads-Up Card (Phase 2 spec: screenWidth - 22dp, 44dp squircle radius, 4dp grid)
+    val ExpandedHorizontalMargin: Dp = 11.dp
+    val ExpandedWidth: Dp = 368.dp
+    val ExpandedHeight: Dp = 160.dp
+    val ExpandedCornerRadius: Dp = 44.dp
     val ExpandedPerimeterPadding: Dp = 16.dp
+
+    /**
+     * Concentric rule: inner radius = outer radius - padding.
+     */
+    fun concentricInnerRadius(outerRadius: Dp, padding: Dp): Dp {
+        return (outerRadius - padding).coerceAtLeast(ObsidianRadius.Sm)
+    }
 
     // 3b. Transient Compact Pill Alerts (Stitch Spec: max 310 × 44dp)
     val TransientPillMaxWidth: Dp = 310.dp
@@ -136,6 +151,32 @@ object ObsidianMetrics {
     val ExpandedAvatarSize: Dp = 44.dp
     val ExpandedMediaArtworkSize: Dp = 56.dp
     val ExpandedMediaArtSize: Dp = ExpandedMediaArtworkSize
+
+    // 9. Stitch iOS Dynamic Island Call States (01. Call & 07. Incoming Call)
+    val ExpandedCallHorizontalMargin: Dp = 10.dp
+    val ExpandedCallCornerRadius: Dp = 60.dp
+    val ExpandedCallBaseHeight: Dp = 72.dp
+    val ExpandedCallAvatarSize: Dp = 48.dp
+    val ExpandedCallActionSize: Dp = 44.dp
+    val ExpandedCallActionSpacing: Dp = 10.dp
+    const val CompactCallWaveformBarCount: Int = 6
+    val CompactCallWaveformWidth: Dp = 27.5.dp
+    val CompactIncomingAvatarSize: Dp = 20.dp
+
+    fun computeExpandedCallTotalHeightDp(compactHeightDp: Float): Float {
+        return maxOf(ExpandedCallBaseHeight.value, compactHeightDp + 24f)
+    }
+
+    // 10. Stitch iOS Dynamic Island Charge State (04. Charge)
+    val ExpandedChargeBaseHeight: Dp = 88.dp
+    val ExpandedChargeCornerRadius: Dp = 32.dp
+    val ExpandedChargeIconTileSize: Dp = 48.dp
+    val ExpandedChargeBoltSize: Dp = 26.dp
+    val ExpandedChargePadding: Dp = 20.dp
+
+    fun computeExpandedChargeTotalHeightDp(compactHeightDp: Float): Float {
+        return maxOf(ExpandedChargeBaseHeight.value, compactHeightDp + 44f)
+    }
 }
 
 @Immutable

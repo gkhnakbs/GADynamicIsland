@@ -25,6 +25,7 @@ import com.gkhnakbs.gadynamicisland.core.ui.island.notification.CallArbiterDecis
 import com.gkhnakbs.gadynamicisland.core.ui.island.notification.CallContactLookupResolver
 import com.gkhnakbs.gadynamicisland.core.ui.island.notification.DirectCallSessionArbiter
 import com.gkhnakbs.gadynamicisland.core.ui.island.notification.IslandNotificationListenerService
+import com.gkhnakbs.gadynamicisland.core.ui.island.notification.RichNotificationParser
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
@@ -65,6 +66,7 @@ interface ShelfControlActions {
 
 interface CallNotificationActions {
     fun triggerActiveCallSpeakerAction(callId: String?): Boolean
+    fun reconcileActiveCallNotifications() = Unit
 }
 
 interface TelephonyControlActions {
@@ -119,6 +121,21 @@ object IslandServiceBridge {
 
     private val _cutoutGeometryFlow = MutableStateFlow<CutoutGeometry?>(null)
     val cutoutGeometryFlow: StateFlow<CutoutGeometry?> = _cutoutGeometryFlow.asStateFlow()
+
+    private val _showIdlePillFlow = MutableStateFlow(true)
+    val showIdlePillFlow: StateFlow<Boolean> = _showIdlePillFlow.asStateFlow()
+
+    fun initPreferences(context: Context) {
+        val enabled = IslandPreferences.isIdlePillEnabled(context)
+        _showIdlePillFlow.value = enabled
+        orchestrator.setIdlePillEnabled(enabled)
+    }
+
+    fun setShowIdlePill(context: Context, enabled: Boolean) {
+        IslandPreferences.setIdlePillEnabled(context, enabled)
+        _showIdlePillFlow.value = enabled
+        orchestrator.setIdlePillEnabled(enabled)
+    }
 
     @Volatile
     private var mediaActionsRef: WeakReference<MediaTransportActions>? = null
@@ -292,7 +309,7 @@ object IslandServiceBridge {
             is IslandUiState.Expanded -> currentUi.payload as? IslandPayload.Media
             is IslandUiState.Split ->
                 (currentUi.primary as? IslandPayload.Media) ?: (currentUi.secondary as? IslandPayload.Media)
-            IslandUiState.Hidden -> null
+            IslandUiState.Hidden, IslandUiState.Idle -> null
         }
     }
 
@@ -374,6 +391,14 @@ object IslandServiceBridge {
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var speakerRoutingJob: Job? = null
+    private var voipLivenessWatchdogJob: Job? = null
+    private var audioNormalReconcileJob: Job? = null
+    @Volatile
+    private var cachedDialerPkg: String? = null
+    @Volatile
+    private var cachedDialerLabel: String = "Telefon"
+    @Volatile
+    private var cachedDialerAtRealtimeMs: Long = -100_000L
     @Volatile
     internal var pendingSpeakerphoneOnAnswer: Boolean = false
         private set
@@ -417,6 +442,10 @@ object IslandServiceBridge {
         call: IslandPayload.IncomingCall,
         enableSpeakerphone: Boolean
     ) {
+        if (orchestrator.isDemoPayloadId(call.id)) {
+            handleDemoAnswerCall(call, enableSpeakerphone)
+            return
+        }
         val appContext = context.applicationContext ?: context
         val nowRealtime = SystemClock.elapsedRealtime()
         lastAnswerRealtimeMs = nowRealtime
@@ -441,17 +470,18 @@ object IslandServiceBridge {
             sendPendingIntentAllowingBackgroundLaunch(appContext, call.acceptIntent)
         }
 
-        // Dinamik Ada durumunu yanıtlanmış (isOngoing = true) hale getir ve küçültülmüş (Compact) görüşme kapsülüne geç
+        // Dinamik Ada durumunu yanıtlanmış (isOngoing = true) hale getir ve 120Hz geçiş için Expanded modda tut
         val nowEpoch = System.currentTimeMillis()
         val decision = callSessionArbiter.onLocalAnswerDispatched(
             enableSpeakerphone = enableSpeakerphone,
-            nowEpochMillis = nowEpoch
+            nowEpochMillis = nowEpoch,
+            nowRealtimeMs = nowRealtime
         )
         if (decision is CallArbiterDecision.PublishCall) {
-            applyCallArbiterDecision(decision)
+            orchestrator.onCallAnsweredFromIsland(decision.payload)
         } else {
             val activeCall = orchestrator.currentCall ?: call
-            orchestrator.updateCall(
+            orchestrator.onCallAnsweredFromIsland(
                 activeCall.copy(
                     isOngoing = true,
                     isSpeakerphoneOn = enableSpeakerphone,
@@ -460,7 +490,6 @@ object IslandServiceBridge {
                     autoExpandOnArrival = false
                 )
             )
-            orchestrator.collapseToCompact()
         }
 
         speakerRoutingJob?.cancel()
@@ -544,6 +573,10 @@ object IslandServiceBridge {
         context: Context,
         call: IslandPayload.IncomingCall
     ) {
+        if (orchestrator.isDemoPayloadId(call.id)) {
+            handleDemoToggleSpeakerphone(call)
+            return
+        }
         val appContext = context.applicationContext ?: context
         val nextSpeakerState = !call.isSpeakerphoneOn
         pendingSpeakerphoneOnAnswer = false
@@ -564,6 +597,38 @@ object IslandServiceBridge {
                 )
             )
         }
+    }
+
+    internal fun handleDemoAnswerCall(
+        call: IslandPayload.IncomingCall,
+        enableSpeakerphone: Boolean,
+        nowEpochMillis: Long = System.currentTimeMillis()
+    ) {
+        val activeCall = orchestrator.currentCall?.takeIf { it.id == call.id } ?: call
+        orchestrator.onCallAnsweredFromIsland(
+            activeCall.copy(
+                isOngoing = true,
+                isSpeakerphoneOn = enableSpeakerphone,
+                callStartEpochMillis = activeCall.callStartEpochMillis.takeIf { it > 0L } ?: nowEpochMillis,
+                statusText = if (enableSpeakerphone) "Hoparlör Açık" else "Görüşme Aktif",
+                autoExpandOnArrival = false
+            )
+        )
+    }
+
+    internal fun handleDemoToggleSpeakerphone(call: IslandPayload.IncomingCall) {
+        val activeCall = orchestrator.currentCall?.takeIf { it.id == call.id } ?: call
+        val nextSpeakerState = !activeCall.isSpeakerphoneOn
+        orchestrator.updateCall(
+            activeCall.copy(
+                isSpeakerphoneOn = nextSpeakerState,
+                statusText = if (nextSpeakerState) "Hoparlör Açık" else "Görüşme Aktif"
+            )
+        )
+    }
+
+    internal fun handleDemoDeclineOrEndCall() {
+        orchestrator.updateCall(null)
     }
 
     private fun triggerDialerSpeakerControl(
@@ -631,18 +696,32 @@ object IslandServiceBridge {
         context: Context,
         call: IslandPayload.IncomingCall
     ) {
+        if (orchestrator.isDemoPayloadId(call.id)) {
+            handleDemoDeclineOrEndCall()
+            return
+        }
         val appContext = context.applicationContext ?: context
         pendingSpeakerphoneOnAnswer = false
         speakerRoutingJob?.cancel()
+        audioNormalReconcileJob?.cancel()
         val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
-        callSessionArbiter.onLocalEndCallDispatched(nowRealtime)
-        sendPendingIntentAllowingBackgroundLaunch(appContext, call.declineIntent)
-        runCatching {
-            val telecom = appContext.getSystemService(TelecomManager::class.java)
-            @Suppress("DEPRECATION")
-            telecom?.endCall()
+        val endResult = callSessionArbiter.onLocalEndCallDispatched(
+            nowRealtimeMs = nowRealtime,
+            targetCallId = call.id,
+            targetNotificationKey = call.notificationKey
+        )
+        syncVoipLivenessWatchdog()
+        val declineSent = sendPendingIntentAllowingBackgroundLaunch(appContext, call.declineIntent)
+        val shouldCallTelecomEnd = endResult.shouldInvokeTelecomEndCall &&
+            (!endResult.onlyDecliningRingingCall || (!declineSent && isDeviceCurrentlyRinging(appContext)))
+        if (shouldCallTelecomEnd) {
+            runCatching {
+                val telecom = appContext.getSystemService(TelecomManager::class.java)
+                @Suppress("DEPRECATION")
+                telecom?.endCall()
+            }
         }
-        orchestrator.updateCall(null)
+        applyCallArbiterDecision(endResult.decision)
     }
 
     /**
@@ -653,13 +732,16 @@ object IslandServiceBridge {
         context: Context,
         callState: Int,
         rawPhoneNumber: String?,
-        isInitialCallback: Boolean = false
+        isInitialCallback: Boolean = false,
+        subscriptionId: Int = DirectCallSessionArbiter.INVALID_SUBSCRIPTION_ID
     ) {
         val appContext = context.applicationContext ?: context
         val defaultDialerPkg = resolveDefaultDialerPackage(appContext)
         val dialerLabel = resolveDefaultDialerLabel(appContext, defaultDialerPkg)
         val nowEpoch = System.currentTimeMillis()
         val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        val isOtherCellularCallActive = callState == TelephonyManager.CALL_STATE_IDLE &&
+            isTelephonyOffHook(appContext)
 
         val decision = callSessionArbiter.onTelephonyStateChanged(
             callState = callState,
@@ -667,7 +749,9 @@ object IslandServiceBridge {
             defaultDialerAppLabel = dialerLabel,
             nowEpochMillis = nowEpoch,
             nowRealtimeMs = nowRealtime,
-            isInitialRegistration = isInitialCallback
+            isInitialRegistration = isInitialCallback,
+            subscriptionId = subscriptionId,
+            isOtherCellularCallActive = isOtherCellularCallActive
         )
         applyCallArbiterDecision(decision)
 
@@ -675,10 +759,16 @@ object IslandServiceBridge {
         if (cleanNumber != null &&
             (callState == TelephonyManager.CALL_STATE_RINGING || callState == TelephonyManager.CALL_STATE_OFFHOOK)
         ) {
-            bridgeScope.launch(Dispatchers.IO) {
-                val contactInfo = callContactResolver.resolveContact(appContext, cleanNumber) ?: return@launch
-                val resolvedDecision = callSessionArbiter.onContactResolved(cleanNumber, contactInfo)
+            val cached = callContactResolver.getCachedContact(cleanNumber)
+            if (cached != null) {
+                val resolvedDecision = callSessionArbiter.onContactResolved(cleanNumber, cached)
                 applyCallArbiterDecision(resolvedDecision)
+            } else {
+                bridgeScope.launch(Dispatchers.IO) {
+                    val contactInfo = callContactResolver.resolveContact(appContext, cleanNumber) ?: return@launch
+                    val resolvedDecision = callSessionArbiter.onContactResolved(cleanNumber, contactInfo)
+                    applyCallArbiterDecision(resolvedDecision)
+                }
             }
         }
     }
@@ -707,6 +797,25 @@ object IslandServiceBridge {
         if (decision is CallArbiterDecision.PublishCall && decision.payload.isOngoing) {
             onOngoingCallNotificationUpdated(appContext, decision.payload)
         }
+
+        val currentPayload = (decision as? CallArbiterDecision.PublishCall)?.payload ?: parsedCall
+        val rawName = currentPayload.callerName.trim()
+        val isPhoneNumber = !rawName.any { it.isLetter() } && rawName.count { it.isDigit() } >= 7
+        val needsEnrichment = currentPayload.avatar == null || isPhoneNumber
+        if (needsEnrichment && rawName.isNotEmpty() && !DirectCallSessionArbiter.isGenericCallTitle(rawName)) {
+            bridgeScope.launch(Dispatchers.IO) {
+                val contactInfo = if (isPhoneNumber) {
+                    callContactResolver.resolveContact(appContext, rawName)
+                } else {
+                    callContactResolver.resolveContactByDisplayName(appContext, rawName)
+                } ?: return@launch
+                val enrichedDecision = callSessionArbiter.onNotificationContactEnriched(
+                    notificationKey = notificationKey,
+                    contactInfo = contactInfo
+                )
+                applyCallArbiterDecision(enrichedDecision)
+            }
+        }
     }
 
     fun onCallNotificationRemoved(
@@ -733,7 +842,101 @@ object IslandServiceBridge {
         applyCallArbiterDecision(decision)
     }
 
+    fun onSystemAudioModeChanged(context: Context, mode: Int) {
+        if (mode != AudioManager.MODE_NORMAL) return
+        val appContext = context.applicationContext ?: context
+        if (!callSessionArbiter.hasActiveNotificationBackedCall() &&
+            !callSessionArbiter.hasActiveCellularSession()
+        ) {
+            return
+        }
+        audioNormalReconcileJob?.cancel()
+        audioNormalReconcileJob = bridgeScope.launch {
+            delay(750L)
+            reconcileActiveCallsNow(appContext)
+            if (callSessionArbiter.hasActiveNotificationBackedCall() ||
+                callSessionArbiter.hasActiveCellularSession()
+            ) {
+                delay(1250L)
+                reconcileActiveCallsNow(appContext)
+            }
+        }
+    }
+
+    fun requestActiveCallReconciliation(context: Context) {
+        val appContext = context.applicationContext ?: context
+        if (!callSessionArbiter.hasActiveNotificationBackedCall() &&
+            !callSessionArbiter.hasActiveCellularSession()
+        ) {
+            return
+        }
+        bridgeScope.launch {
+            reconcileActiveCallsNow(appContext)
+        }
+    }
+
+    fun reconcileLiveCallNotificationKeys(
+        context: Context,
+        liveValidCallKeys: Set<String>
+    ) {
+        val appContext = context.applicationContext ?: context
+        val isCellularIdle = isTelephonyCallIdle(appContext)
+        val decision = callSessionArbiter.reconcileActiveNotificationKeys(
+            liveValidCallKeys = liveValidCallKeys,
+            isCellularIdle = isCellularIdle
+        )
+        applyCallArbiterDecision(decision)
+    }
+
+    private fun reconcileActiveCallsNow(appContext: Context) {
+        callNotificationActionsRef?.get()?.reconcileActiveCallNotifications()
+        if (callSessionArbiter.hasActiveCellularSession() && isTelephonyCallIdle(appContext)) {
+            onDirectTelephonyCallState(
+                context = appContext,
+                callState = TelephonyManager.CALL_STATE_IDLE,
+                rawPhoneNumber = null,
+                isInitialCallback = false
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isTelephonyCallIdle(context: Context): Boolean {
+        return runCatching {
+            val tm = context.getSystemService(TelephonyManager::class.java)
+            tm?.callState == TelephonyManager.CALL_STATE_IDLE
+        }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isTelephonyOffHook(context: Context): Boolean {
+        return runCatching {
+            val tm = context.getSystemService(TelephonyManager::class.java)
+            tm?.callState == TelephonyManager.CALL_STATE_OFFHOOK
+        }.getOrDefault(false)
+    }
+
+    private fun syncVoipLivenessWatchdog() {
+        if (callSessionArbiter.hasActiveNotificationBackedCall()) {
+            if (voipLivenessWatchdogJob?.isActive == true) return
+            voipLivenessWatchdogJob = bridgeScope.launch {
+                while (callSessionArbiter.hasActiveNotificationBackedCall()) {
+                    delay(2500L)
+                    if (!callSessionArbiter.hasActiveNotificationBackedCall()) break
+                    callNotificationActionsRef?.get()?.reconcileActiveCallNotifications()
+                }
+            }
+        } else {
+            voipLivenessWatchdogJob?.cancel()
+            voipLivenessWatchdogJob = null
+        }
+    }
+
     internal fun resetCallArbiterForTest() {
+        voipLivenessWatchdogJob?.cancel()
+        voipLivenessWatchdogJob = null
+        audioNormalReconcileJob?.cancel()
+        audioNormalReconcileJob = null
         callSessionArbiter.reset()
     }
 
@@ -743,6 +946,7 @@ object IslandServiceBridge {
             CallArbiterDecision.ClearCall -> {
                 pendingSpeakerphoneOnAnswer = false
                 speakerRoutingJob?.cancel()
+                audioNormalReconcileJob?.cancel()
                 orchestrator.updateCall(null)
             }
             is CallArbiterDecision.PublishCall -> {
@@ -752,15 +956,35 @@ object IslandServiceBridge {
                 }
             }
         }
+        syncVoipLivenessWatchdog()
     }
 
     private fun resolveDefaultDialerPackage(context: Context): String? {
-        return runCatching {
+        val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (cachedDialerPkg != null && (nowRealtime - cachedDialerAtRealtimeMs) in 0L..30_000L) {
+            return cachedDialerPkg
+        }
+        val resolvedPkg = runCatching {
             context.getSystemService(TelecomManager::class.java)?.defaultDialerPackage
         }.getOrNull()
+        cachedDialerPkg = resolvedPkg
+        cachedDialerLabel = resolveUncachedDialerLabel(context, resolvedPkg)
+        cachedDialerAtRealtimeMs = nowRealtime
+        return resolvedPkg
     }
 
     private fun resolveDefaultDialerLabel(context: Context, dialerPkg: String?): String {
+        if (dialerPkg.isNullOrBlank()) return "Telefon"
+        val nowRealtime = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (dialerPkg == cachedDialerPkg && (nowRealtime - cachedDialerAtRealtimeMs) in 0L..30_000L) {
+            return cachedDialerLabel
+        }
+        val resolved = resolveUncachedDialerLabel(context, dialerPkg)
+        cachedDialerLabel = resolved
+        return resolved
+    }
+
+    private fun resolveUncachedDialerLabel(context: Context, dialerPkg: String?): String {
         if (dialerPkg.isNullOrBlank()) return "Telefon"
         return runCatching {
             val pm = context.packageManager
@@ -898,25 +1122,131 @@ object IslandServiceBridge {
 
     fun postOtpAlertFromDirectSms(
         otpCode: String,
-        senderTitle: String
+        senderTitle: String,
+        context: Context? = null,
+        rawOriginatingAddress: String? = null
     ) {
         val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
-        if (!shouldAcceptOtp(otpCode, now)) return
+        val normalizedTitle = senderTitle.trim().ifEmpty { "SMS" }
+        if (!shouldAcceptOtp(otpCode, now)) {
+            maybeEnrichExistingOtpAlert(
+                otpCode = otpCode,
+                candidateTitle = normalizedTitle,
+                candidateIcon = null
+            )
+            resolveOtpContactIfNeeded(
+                context = context,
+                otpCode = otpCode,
+                rawAddressOrTitle = rawOriginatingAddress?.takeIf { it.isNotBlank() } ?: normalizedTitle
+            )
+            return
+        }
         orchestrator.postTransientAlert(
             com.gkhnakbs.gadynamicisland.core.ui.island.notification.SmsOtpReceiver.buildDirectSmsOtpPayload(
                 otpCode = otpCode,
-                senderTitle = senderTitle
+                senderTitle = normalizedTitle
             )
+        )
+        resolveOtpContactIfNeeded(
+            context = context,
+            otpCode = otpCode,
+            rawAddressOrTitle = rawOriginatingAddress?.takeIf { it.isNotBlank() } ?: normalizedTitle
         )
     }
 
-    fun postOtpAlertFromNotification(alert: IslandPayload.TransientSystemAlert) {
+    fun postOtpAlertFromNotification(
+        alert: IslandPayload.TransientSystemAlert,
+        context: Context? = null
+    ) {
         val code = alert.copyableText?.trim()
         if (!code.isNullOrEmpty()) {
             val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
-            if (!shouldAcceptOtp(code, now)) return
+            if (!shouldAcceptOtp(code, now)) {
+                maybeEnrichExistingOtpAlert(
+                    otpCode = code,
+                    candidateTitle = alert.title,
+                    candidateIcon = alert.icon
+                )
+                resolveOtpContactIfNeeded(
+                    context = context,
+                    otpCode = code,
+                    rawAddressOrTitle = alert.title
+                )
+                return
+            }
         }
         orchestrator.postTransientAlert(alert)
+        if (!code.isNullOrEmpty()) {
+            resolveOtpContactIfNeeded(
+                context = context,
+                otpCode = code,
+                rawAddressOrTitle = alert.title
+            )
+        }
+    }
+
+    private fun maybeEnrichExistingOtpAlert(
+        otpCode: String,
+        candidateTitle: String,
+        candidateIcon: androidx.compose.ui.graphics.ImageBitmap?
+    ) {
+        orchestrator.enrichActiveTransientAlert(otpCode) { current ->
+            val nextTitle = if (isRicherOtpSenderTitle(current.title, candidateTitle)) {
+                candidateTitle.trim()
+            } else {
+                current.title
+            }
+            val nextIcon = current.icon ?: candidateIcon
+            current.copy(
+                title = nextTitle,
+                icon = nextIcon
+            )
+        }
+    }
+
+    private fun isRicherOtpSenderTitle(current: String, candidate: String): Boolean {
+        val cand = candidate.trim()
+        if (cand.isEmpty() || RichNotificationParser.isGenericMessagingHeader(cand)) return false
+        val cur = current.trim()
+        if (cur.isEmpty() ||
+            cur.equals("SMS", ignoreCase = true) ||
+            cur.equals("Mesaj", ignoreCase = true) ||
+            RichNotificationParser.isGenericMessagingHeader(cur)
+        ) {
+            return true
+        }
+        val curHasLetters = cur.any { it.isLetter() }
+        val candHasLetters = cand.any { it.isLetter() }
+        return !curHasLetters && candHasLetters
+    }
+
+    private fun resolveOtpContactIfNeeded(
+        context: Context?,
+        otpCode: String,
+        rawAddressOrTitle: String
+    ) {
+        if (context == null) return
+        val clean = rawAddressOrTitle.trim()
+        val isPhoneLike = !clean.any { it.isLetter() } && clean.count { it.isDigit() } >= 7
+        if (!isPhoneLike) return
+        val appContext = context.applicationContext ?: context
+        val cached = callContactResolver.getCachedContact(clean)
+        if (cached != null) {
+            maybeEnrichExistingOtpAlert(
+                otpCode = otpCode,
+                candidateTitle = cached.displayName,
+                candidateIcon = cached.avatar
+            )
+            return
+        }
+        bridgeScope.launch(Dispatchers.IO) {
+            val resolved = callContactResolver.resolveContact(appContext, clean) ?: return@launch
+            maybeEnrichExistingOtpAlert(
+                otpCode = otpCode,
+                candidateTitle = resolved.displayName,
+                candidateIcon = resolved.avatar
+            )
+        }
     }
 
     /**

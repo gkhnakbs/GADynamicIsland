@@ -4,12 +4,16 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.app.Person
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
 import android.telephony.TelephonyManager
+import android.text.Spanned
+import android.text.style.StyleSpan
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -38,15 +42,21 @@ class RichNotificationParser(
         val id = sbn.key ?: "${pkg}_${sbn.id}"
 
         var title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val bigTitle = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()?.trim().orEmpty()
         val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+        val hiddenConversationTitle = extras.getCharSequence(KEY_HIDDEN_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
         var text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
         val infoText = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString()?.trim().orEmpty()
         val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim().orEmpty()
+        val appLabel = resolveAppLabel(context, pkg)
+        val selfDisplayName = resolveMessagingSelfName(extras)
         val messagingText = extractLatestMessagingText(extras)
         val previousMessagingText = extractPreviousMessagingText(extras)
-        val messagingSender = extractLatestMessagingSender(extras)
+        val messagingSenderInfo = extractLatestMessagingSenderInfo(extras, selfDisplayName, appLabel)
+        val peopleListSenderInfo = extractPeopleListSenderInfo(extras, selfDisplayName, appLabel)
+        val messagingSender = messagingSenderInfo.name
         val tickerText = notification.tickerText?.toString()?.trim().orEmpty()
 
         // Android 15 / 16 (API 35-36) shortCriticalText anahtarı
@@ -65,6 +75,9 @@ class RichNotificationParser(
 
         if (title.isEmpty() && messagingSender.isNotEmpty()) {
             title = messagingSender
+        }
+        if (title.isEmpty() && peopleListSenderInfo.name.isNotEmpty()) {
+            title = peopleListSenderInfo.name
         }
         if (title.isEmpty() && conversationTitle.isNotEmpty()) {
             title = conversationTitle
@@ -97,7 +110,7 @@ class RichNotificationParser(
         }
 
         // 1. Kritik Gelen / Aktif Arama (CATEGORY_CALL veya CallStyle)
-        if (isIncomingCallNotification(notification, extras)) {
+        if (isIncomingCallNotification(notification, extras, pkg)) {
             val callType = extras.getInt(Notification.EXTRA_CALL_TYPE, -1)
             val isDeviceRinging = isSystemCallRinging(context)
             val isDeviceInActiveCall = isSystemCallOffHook(context)
@@ -114,7 +127,6 @@ class RichNotificationParser(
                 return null
             }
 
-            val avatar = iconCache.getOrLoad(context, pkg, largeIcon)
             val actions = notification.actions.orEmpty()
 
             // Android 12+ (API 31+) Notification.CallStyle standart PendingIntent anahtarları
@@ -128,7 +140,13 @@ class RichNotificationParser(
             val declineIntent = styleDeclineIntent
                 ?: styleHangUpIntent
                 ?: actionDecline
-                ?: actions.firstOrNull()?.actionIntent
+                ?: actions.firstOrNull { action ->
+                    val label = action.title?.toString()
+                    action.actionIntent != null &&
+                        !isCallbackOrNonLiveAction(label) &&
+                        !isReplyAction(label) &&
+                        !isSpeakerAction(label)
+                }?.actionIntent
 
             val fallbackAcceptAction = if (actions.size >= 2 && actionDecline != null) {
                 actions.firstOrNull { action ->
@@ -136,6 +154,7 @@ class RichNotificationParser(
                     action.actionIntent != null &&
                         action.actionIntent != declineIntent &&
                         !isDeclineAction(label) &&
+                        !isCallbackOrNonLiveAction(label) &&
                         !isReplyAction(label) &&
                         !isSpeakerAction(label)
                 }?.actionIntent
@@ -150,6 +169,30 @@ class RichNotificationParser(
                 ?: notification.contentIntent
 
             val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
+            val hasExplicitCallControls = styleAnswerIntent != null ||
+                styleDeclineIntent != null ||
+                styleHangUpIntent != null ||
+                actionAccept != null ||
+                actionDecline != null
+            if (isStaticNonLiveCallNotification(
+                    notificationFlags = notification.flags,
+                    callType = callType,
+                    hasExplicitCallControls = hasExplicitCallControls,
+                    hasFullScreenCall = notification.fullScreenIntent != null,
+                    showChronometer = showChronometer,
+                    isDeviceRinging = isDeviceRinging
+                )
+            ) {
+                return null
+            }
+
+            val avatar = resolveCallAvatarBitmap(
+                context = context,
+                pkg = pkg,
+                notification = notification,
+                extras = extras,
+                callPerson = callPerson
+            )
             val hasExplicitAnswer = styleAnswerIntent != null || actionAccept != null
             val isOngoing = inferIsOngoingCall(
                 callType = callType,
@@ -191,7 +234,7 @@ class RichNotificationParser(
             return IslandPayload.IncomingCall(
                 id = id,
                 callerName = title.ifEmpty { "Gelen Arama" },
-                appName = resolveAppLabel(context, pkg),
+                appName = appLabel,
                 statusText = statusText,
                 isOngoing = isOngoing,
                 isSpeakerphoneOn = false,
@@ -285,14 +328,24 @@ class RichNotificationParser(
                 null
             }
         if (otpCode != null) {
-            val appIcon = iconCache.getOrLoad(context, pkg, largeIcon)
-            val appLabel = resolveAppLabel(context, pkg)
+            val otpIconSource = messagingSenderInfo.icon
+                ?: peopleListSenderInfo.icon
+                ?: notification.getLargeIcon()
+                ?: notification.smallIcon.takeUnless { isGenericMessagingAppLabel(appLabel) }
+            val appIcon = iconCache.getOrLoad(context, pkg, otpIconSource)
+            val inboxOrTickerSender = extractInboxOrTickerSender(extras, tickerText, appLabel)
+            val bodyBrand = SmsOtpReceiver.extractBrandFromBody(effectiveBody).orEmpty()
             val senderLabel = resolveMessageSenderLabel(
                 title = title,
                 conversationTitle = conversationTitle,
                 messagingSender = messagingSender,
                 subText = subText,
-                appLabel = appLabel
+                appLabel = appLabel,
+                bigTitle = bigTitle,
+                hiddenConversationTitle = hiddenConversationTitle,
+                peopleSender = peopleListSenderInfo.name,
+                inboxOrTickerSender = inboxOrTickerSender,
+                bodyBrand = bodyBrand
             )
             return IslandPayload.TransientSystemAlert(
                 id = id,
@@ -515,11 +568,25 @@ class RichNotificationParser(
         val allTexts: List<String> = emptyList()
     )
 
-    internal fun isIncomingCallNotification(notification: Notification, extras: Bundle): Boolean {
+    internal fun isIncomingCallNotification(
+        notification: Notification,
+        extras: Bundle,
+        packageName: String = ""
+    ): Boolean {
         if (notification.category == Notification.CATEGORY_CALL) return true
         val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
         if (template.contains("CallStyle")) return true
-        return extras.containsKey("android.callType")
+        if (extras.containsKey("android.callType")) return true
+        if (notification.fullScreenIntent != null && packageName.isNotBlank()) {
+            val lowPkg = packageName.trim().lowercase(Locale.ROOT)
+            if (lowPkg in DirectCallSessionArbiter.KNOWN_VOIP_PACKAGES) {
+                val actions = notification.actions.orEmpty()
+                val hasAccept = actions.any { isAcceptAction(it.title?.toString()) }
+                val hasDecline = actions.any { isDeclineAction(it.title?.toString()) }
+                if (hasAccept && hasDecline) return true
+            }
+        }
+        return false
     }
 
     internal fun isMissedCallHistoryNotification(
@@ -531,8 +598,9 @@ class RichNotificationParser(
         isDeviceRinging: Boolean,
         isDeviceInActiveCall: Boolean
     ): Boolean {
-        if (isDeviceRinging || isDeviceInActiveCall) return false
-        val isOngoingFlag = (notificationFlags and Notification.FLAG_ONGOING_EVENT) != 0
+        val isOngoingFlag = (notificationFlags and (
+            Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE
+            )) != 0
         if (isOngoingFlag) return false
         if (callType == Notification.CallStyle.CALL_TYPE_INCOMING ||
             callType == Notification.CallStyle.CALL_TYPE_ONGOING ||
@@ -541,10 +609,31 @@ class RichNotificationParser(
             return false
         }
         val combined = normalizeForOtpSearch("$title $body $subText")
-        return combined.contains("cevapsiz arama") ||
-            combined.contains("cevapsiz cagri") ||
-            combined.contains("missed call") ||
-            combined.contains("yanitsiz cagri")
+        return POST_CALL_HISTORY_REGEX.containsMatchIn(combined) && !isDeviceRinging
+    }
+
+    internal fun isStaticNonLiveCallNotification(
+        notificationFlags: Int,
+        callType: Int,
+        hasExplicitCallControls: Boolean,
+        hasFullScreenCall: Boolean,
+        showChronometer: Boolean,
+        isDeviceRinging: Boolean
+    ): Boolean {
+        val hasLiveCallFlags = (notificationFlags and (
+            Notification.FLAG_ONGOING_EVENT or
+                Notification.FLAG_FOREGROUND_SERVICE or
+                Notification.FLAG_INSISTENT
+            )) != 0
+        val isKnownCallStyleType = callType == Notification.CallStyle.CALL_TYPE_INCOMING ||
+            callType == Notification.CallStyle.CALL_TYPE_ONGOING ||
+            callType == Notification.CallStyle.CALL_TYPE_SCREENING
+        return !hasLiveCallFlags &&
+            !isKnownCallStyleType &&
+            !hasExplicitCallControls &&
+            !hasFullScreenCall &&
+            !showChronometer &&
+            !isDeviceRinging
     }
 
     internal fun isScreenOrMediaRecordingNotification(
@@ -739,25 +828,198 @@ class RichNotificationParser(
         return findBestOtpCandidateInText(latestMessage, hasExternalKeywordContext = true)
     }
 
+    private data class ExtractedPersonInfo(
+        val name: String = "",
+        val icon: Icon? = null
+    )
+
     @Suppress("DEPRECATION")
-    private fun extractLatestMessagingSender(extras: Bundle): String {
-        val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
-        if (!messages.isNullOrEmpty()) {
+    private fun resolveCallAvatarBitmap(
+        context: Context,
+        pkg: String,
+        notification: Notification,
+        extras: Bundle,
+        callPerson: Person?
+    ): ImageBitmap? {
+        val candidateIcons = ArrayList<Icon>(4)
+        callPerson?.icon?.let { candidateIcons.add(it) }
+        extractPeopleListSenderInfo(extras, selfDisplayName = "", appLabel = "").icon?.let {
+            candidateIcons.add(it)
+        }
+        extractLatestMessagingSenderInfo(extras, selfDisplayName = "", appLabel = "").icon?.let {
+            candidateIcons.add(it)
+        }
+        notification.getLargeIcon()?.let { candidateIcons.add(it) }
+
+        for (icon in candidateIcons) {
+            iconCache.getOrLoad(context, pkg, icon)?.let { return it }
+        }
+
+        val bigLargeIconObj = resolveExtraIcon(extras, Notification.EXTRA_LARGE_ICON_BIG)
+        if (bigLargeIconObj != null) {
+            iconCache.getOrLoad(context, pkg, bigLargeIconObj)?.let { return it }
+        }
+        val bigLargeBitmap = resolveExtraBitmap(extras, Notification.EXTRA_LARGE_ICON_BIG)
+        if (bigLargeBitmap != null) {
+            iconCache.getOrLoadFromBitmap(pkg, bigLargeBitmap)?.let { return it }
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveExtraIcon(extras: Bundle, key: String): Icon? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelable(key, Icon::class.java)
+            } else {
+                extras.getParcelable(key) as? Icon
+            }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveExtraBitmap(extras: Bundle, key: String): Bitmap? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelable(key, Bitmap::class.java)
+            } else {
+                extras.getParcelable(key) as? Bitmap
+            }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveMessagingSelfName(extras: Bundle): String {
+        val messagingPerson = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON, Person::class.java)
+            } else {
+                extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON) as? Person
+            }
+        }.getOrNull()
+        val personName = messagingPerson?.name?.toString()?.trim().orEmpty()
+        if (personName.isNotEmpty()) return personName
+        return extras.getCharSequence("android.selfDisplayName")?.toString()?.trim().orEmpty()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractLatestMessagingSenderInfo(
+        extras: Bundle,
+        selfDisplayName: String,
+        appLabel: String
+    ): ExtractedPersonInfo {
+        val arrays = listOfNotNull(
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES),
+            extras.getParcelableArray(Notification.EXTRA_HISTORIC_MESSAGES)
+        )
+        for (messages in arrays) {
             for (i in messages.indices.reversed()) {
                 val bundle = messages[i] as? Bundle ?: continue
-                val senderPerson = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    bundle.getParcelable("sender_person", Person::class.java)
-                } else {
-                    bundle.getParcelable("sender_person") as? Person
-                }
+                val senderPerson = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        bundle.getParcelable("sender_person", Person::class.java)
+                            ?: bundle.getParcelable("person", Person::class.java)
+                    } else {
+                        (bundle.getParcelable("sender_person") as? Person)
+                            ?: (bundle.getParcelable("person") as? Person)
+                    }
+                }.getOrNull()
                 val personName = senderPerson?.name?.toString()?.trim().orEmpty()
-                if (personName.isNotEmpty()) return personName
+                if (personName.isNotEmpty() &&
+                    !personName.equals(selfDisplayName, ignoreCase = true) &&
+                    !isGenericMessagingHeader(personName, appLabel)
+                ) {
+                    return ExtractedPersonInfo(name = personName, icon = senderPerson?.icon)
+                }
 
                 val senderText = bundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
-                if (senderText.isNotEmpty()) return senderText
+                if (senderText.isNotEmpty() &&
+                    !senderText.equals(selfDisplayName, ignoreCase = true) &&
+                    !isGenericMessagingHeader(senderText, appLabel)
+                ) {
+                    return ExtractedPersonInfo(name = senderText, icon = senderPerson?.icon)
+                }
             }
         }
+        return ExtractedPersonInfo()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractPeopleListSenderInfo(
+        extras: Bundle,
+        selfDisplayName: String,
+        appLabel: String
+    ): ExtractedPersonInfo {
+        val people = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelableArrayList(Notification.EXTRA_PEOPLE_LIST, Person::class.java)
+            } else {
+                extras.getParcelableArrayList<Person>(Notification.EXTRA_PEOPLE_LIST)
+            }
+        }.getOrNull().orEmpty()
+        for (person in people) {
+            val name = person?.name?.toString()?.trim().orEmpty()
+            if (name.isNotEmpty() &&
+                !name.equals(selfDisplayName, ignoreCase = true) &&
+                !isGenericMessagingHeader(name, appLabel)
+            ) {
+                return ExtractedPersonInfo(name = name, icon = person?.icon)
+            }
+        }
+        val firstIcon = people.firstOrNull { it?.icon != null }?.icon
+        return ExtractedPersonInfo(icon = firstIcon)
+    }
+
+    private fun extractInboxOrTickerSender(
+        extras: Bundle,
+        tickerText: String,
+        appLabel: String
+    ): String {
+        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+        if (!textLines.isNullOrEmpty()) {
+            val latestLine = textLines.lastOrNull()
+            if (latestLine is Spanned) {
+                val spans = latestLine.getSpans(0, latestLine.length, StyleSpan::class.java)
+                val boldSpan = spans.firstOrNull { span ->
+                    (span.style and Typeface.BOLD) != 0 &&
+                        latestLine.getSpanStart(span) == 0 &&
+                        latestLine.getSpanEnd(span) in 2..36
+                }
+                if (boldSpan != null) {
+                    val candidate = latestLine.subSequence(0, latestLine.getSpanEnd(boldSpan))
+                        .toString()
+                        .trim()
+                        .trimEnd(':')
+                        .trim()
+                    if (isUsableSenderPrefix(candidate, appLabel)) {
+                        return candidate
+                    }
+                }
+            }
+            val lineStr = latestLine?.toString()?.trim().orEmpty()
+            extractColonSenderPrefix(lineStr, appLabel)?.let { return it }
+        }
+        if (tickerText.isNotEmpty()) {
+            extractColonSenderPrefix(tickerText, appLabel)?.let { return it }
+        }
         return ""
+    }
+
+    private fun extractColonSenderPrefix(line: String, appLabel: String): String? {
+        val candidate = COLON_SENDER_LINE_REGEX.find(line)?.groupValues?.getOrNull(1)?.trim() ?: return null
+        return candidate.takeIf { isUsableSenderPrefix(it, appLabel) }
+    }
+
+    private fun isUsableSenderPrefix(candidate: String, appLabel: String): Boolean {
+        if (candidate.length !in 2..36) return false
+        if (isGenericMessagingHeader(candidate, appLabel)) return false
+        val norm = normalizeAsciiTr(candidate)
+        return norm !in NON_SENDER_LINE_PREFIXES &&
+            !norm.contains("kod") &&
+            !norm.contains("sifre") &&
+            !norm.contains("code") &&
+            !norm.contains("otp") &&
+            !norm.contains("dogrulama")
     }
 
     internal fun resolveMessageSenderLabel(
@@ -765,35 +1027,67 @@ class RichNotificationParser(
         conversationTitle: String = "",
         messagingSender: String = "",
         subText: String = "",
-        appLabel: String = ""
+        appLabel: String = "",
+        bigTitle: String = "",
+        hiddenConversationTitle: String = "",
+        peopleSender: String = "",
+        inboxOrTickerSender: String = "",
+        bodyBrand: String = ""
     ): String {
         val cleanTitle = title.trim()
         val cleanSender = messagingSender.trim()
+        val cleanPeople = peopleSender.trim()
         val cleanConv = conversationTitle.trim()
+        val cleanBigTitle = bigTitle.trim()
+        val cleanHiddenConv = hiddenConversationTitle.trim()
+        val cleanInboxOrTicker = inboxOrTickerSender.trim()
+        val cleanBodyBrand = bodyBrand.trim()
         val cleanSub = subText.trim()
-        return when {
-            cleanSender.isNotEmpty() && (cleanTitle.isEmpty() || isGenericMessagingHeader(cleanTitle, appLabel)) -> cleanSender
-            cleanTitle.isNotEmpty() && !isGenericMessagingHeader(cleanTitle, appLabel) -> cleanTitle
-            cleanConv.isNotEmpty() -> cleanConv
-            cleanSender.isNotEmpty() -> cleanSender
-            cleanSub.isNotEmpty() -> cleanSub
-            cleanTitle.isNotEmpty() -> cleanTitle
-            appLabel.isNotEmpty() -> appLabel
-            else -> "Mesaj"
+
+        val isShortNumericTitle = cleanTitle.isNotEmpty() &&
+            !cleanTitle.any { it.isLetter() } &&
+            cleanTitle.length <= 6
+
+        val candidates = if (isShortNumericTitle && cleanBodyBrand.isNotEmpty()) {
+            listOf(
+                cleanSender,
+                cleanPeople,
+                cleanConv,
+                cleanHiddenConv,
+                cleanBigTitle,
+                cleanInboxOrTicker,
+                cleanBodyBrand,
+                cleanTitle,
+                cleanSub
+            )
+        } else {
+            listOf(
+                if (cleanTitle.isNotEmpty() && !isGenericMessagingHeader(cleanTitle, appLabel)) cleanTitle else "",
+                cleanSender,
+                cleanPeople,
+                cleanBigTitle,
+                cleanConv,
+                cleanHiddenConv,
+                cleanInboxOrTicker,
+                cleanBodyBrand,
+                cleanSub
+            )
         }
+
+        for (candidate in candidates) {
+            if (candidate.isNotEmpty() && !isGenericMessagingHeader(candidate, appLabel)) {
+                return candidate
+            }
+        }
+
+        if (appLabel.isNotBlank() && !isGenericMessagingAppLabel(appLabel)) {
+            return appLabel.trim()
+        }
+        return "SMS"
     }
 
-    private fun isGenericMessagingHeader(header: String, appLabel: String): Boolean {
-        val norm = normalizeForOtpSearch(header)
-        if (appLabel.isNotBlank() && norm == normalizeForOtpSearch(appLabel)) return true
-        return norm == "mesaj" ||
-            norm == "mesajlar" ||
-            norm == "messages" ||
-            norm == "yeni mesaj" ||
-            norm == "new message" ||
-            norm == "sms" ||
-            norm.startsWith("dogrulama kodu")
-    }
+    internal fun isGenericMessagingHeader(header: String, appLabel: String = ""): Boolean =
+        Companion.isGenericMessagingHeader(header, appLabel)
 
     /**
      * Türkçe ve İngilizce bildirim/SMS metinlerinden ("verification", "code", "parola",
@@ -932,23 +1226,7 @@ class RichNotificationParser(
         return bestCode
     }
 
-    internal fun normalizeForOtpSearch(input: String): String {
-        val sb = StringBuilder(input.length)
-        for (ch in input) {
-            when (ch) {
-                '\u0307' -> continue // Combining dot above
-                'İ', 'I', 'ı', 'i' -> sb.append('i')
-                'Ş', 'ş' -> sb.append('s')
-                'Ğ', 'ğ' -> sb.append('g')
-                'Ü', 'ü' -> sb.append('u')
-                'Ö', 'ö' -> sb.append('o')
-                'Ç', 'ç' -> sb.append('c')
-                in 'A'..'Z' -> sb.append(ch + 32)
-                else -> sb.append(ch.lowercaseChar())
-            }
-        }
-        return sb.toString()
-    }
+    internal fun normalizeForOtpSearch(input: String): String = normalizeAsciiTr(input)
 
     @Suppress("DEPRECATION")
     private fun resolveCallPerson(extras: Bundle): Person? {
@@ -1004,6 +1282,14 @@ class RichNotificationParser(
         }.getOrDefault(false)
     }
 
+    @Suppress("DEPRECATION")
+    internal fun isSystemCellularCallOffHook(context: Context): Boolean {
+        return runCatching {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            tm?.callState == TelephonyManager.CALL_STATE_OFFHOOK
+        }.getOrDefault(false)
+    }
+
     internal fun inferIsOngoingCall(
         callType: Int,
         hasExplicitAnswer: Boolean,
@@ -1028,7 +1314,12 @@ class RichNotificationParser(
         val combined = normalizeForOtpSearch("$title $body $subText")
         val hasExplicitIncomingKeyword = combined.contains("gelen arama") ||
             combined.contains("gelen cagri") ||
+            combined.contains("arama bekliyor") ||
+            combined.contains("bekleyen arama") ||
+            combined.contains("bekleyen cagri") ||
+            combined.contains("cagri bekliyor") ||
             combined.contains("incoming call") ||
+            combined.contains("call waiting") ||
             combined == "incoming"
         if (hasExplicitIncomingKeyword) {
             return false
@@ -1133,6 +1424,18 @@ class RichNotificationParser(
         if (label.isNullOrBlank()) return false
         val l = normalizeForOtpSearch(label)
         return l.contains("mesaj") || l.contains("sms") || l.contains("reply") || l.contains("message")
+    }
+
+    internal fun isCallbackOrNonLiveAction(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val l = normalizeForOtpSearch(label).trim()
+        return l == "ara" ||
+            l == "call" ||
+            l.contains("geri ara") ||
+            l.contains("tekrar ara") ||
+            l.contains("call back") ||
+            l.contains("callback") ||
+            l.contains("redial")
     }
 
     internal fun isSpeakerAction(label: String?): Boolean {
@@ -1267,8 +1570,70 @@ class RichNotificationParser(
         const val KEY_PROGRESS_POINTS = "android.progressPoints"
         const val KEY_PROGRESS_TRACKER_ICON = "android.progressTrackerIcon"
         const val KEY_SHORT_CRITICAL_TEXT = "android.shortCriticalText"
+        const val KEY_HIDDEN_CONVERSATION_TITLE = "android.hiddenConversationTitle"
+
+        private val COLON_SENDER_LINE_REGEX = Regex("""^([^:\n]{2,36}):\s+.+""")
+        private val GENERIC_MESSAGE_COUNT_REGEX = Regex(
+            """^(?:\d+\s+(?:yeni\s+|okunmamis\s+|new\s+|unread\s+)?(?:mesaj\w*|messages?)|(?:mesaj\w*|messages?)\s*\(\d+\))$"""
+        )
+        private val GENERIC_MESSAGING_HEADERS = setOf(
+            "mesaj", "mesajlar", "messages", "google messages", "google mesajlar",
+            "samsung messages", "samsung mesajlar", "android messages",
+            "xiaomi messages", "mi mesajlar", "yeni mesaj", "yeni mesajlar",
+            "new message", "new messages", "sms", "mms", "rcs", "chat", "sohbet",
+            "bildirim", "bildirimler", "notification", "notifications",
+            "sim 1", "sim 2", "sim1", "sim2", "sistem"
+        )
+        private val GENERIC_MESSAGING_APP_LABELS = setOf(
+            "mesaj", "mesajlar", "messages", "google messages", "google mesajlar",
+            "samsung messages", "samsung mesajlar", "android messages",
+            "xiaomi messages", "mi mesajlar", "sms", "mms", "sistem"
+        )
+        private val NON_SENDER_LINE_PREFIXES = setOf(
+            "not", "note", "bilgi", "info", "uyari", "warning", "dikkat", "hatirlatma"
+        )
+
+        internal fun normalizeAsciiTr(input: String): String {
+            val sb = StringBuilder(input.length)
+            for (ch in input) {
+                when (ch) {
+                    '\u0307' -> continue
+                    'İ', 'I', 'ı', 'i' -> sb.append('i')
+                    'Ş', 'ş' -> sb.append('s')
+                    'Ğ', 'ğ' -> sb.append('g')
+                    'Ü', 'ü' -> sb.append('u')
+                    'Ö', 'ö' -> sb.append('o')
+                    'Ç', 'ç' -> sb.append('c')
+                    in 'A'..'Z' -> sb.append(ch + 32)
+                    else -> sb.append(ch.lowercaseChar())
+                }
+            }
+            return sb.toString()
+        }
+
+        internal fun isGenericMessagingAppLabel(appLabel: String): Boolean {
+            val norm = normalizeAsciiTr(appLabel.trim())
+            return norm.isEmpty() || norm in GENERIC_MESSAGING_APP_LABELS
+        }
+
+        internal fun isGenericMessagingHeader(header: String, appLabel: String = ""): Boolean {
+            val norm = normalizeAsciiTr(header.trim())
+            if (norm.isEmpty()) return true
+            if (appLabel.isNotBlank() && norm == normalizeAsciiTr(appLabel.trim())) return true
+            if (norm in GENERIC_MESSAGING_HEADERS) return true
+            if (GENERIC_MESSAGE_COUNT_REGEX.matches(norm)) return true
+            return norm.startsWith("dogrulama kodu") ||
+                norm.startsWith("onay kodu") ||
+                norm == "verification code" ||
+                norm == "tek kullanimlik sifre" ||
+                norm == "security code"
+        }
 
         private val TURKISH_LOCALE = Locale.forLanguageTag("tr-TR")
+
+        private val POST_CALL_HISTORY_REGEX = Regex(
+            """\b(?:(?:cevapsiz|yanitsiz|kacirilan)(?:\s+\w+){0,3}\s+(?:arama\w*|cagri\w*)|missed(?:\s+\w+){0,3}\s+calls?|(?:arama|cagri|gorusme|toplanti)\s+(?:sonlandi\w*|sona\s+erdi|bitti|kapandi|reddedildi|iptal\s+edildi)|call\s+(?:ended|disconnected|declined|cancelled|canceled|completed|terminated|failed)|baska\s+(?:bir\s+)?cihazda\s+yanitlandi|answered\s+(?:on\s+another\s+device|elsewhere)|sesli\s+mesaj|voicemail)\b"""
+        )
 
         // Ön-derlenmiş (Pre-compiled) Regex Desenleri — Sıfır çalışma zamanı derleme maliyeti
         private val DISTANCE_REGEX = Regex(

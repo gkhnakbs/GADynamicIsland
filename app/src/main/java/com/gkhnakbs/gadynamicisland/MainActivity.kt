@@ -1,6 +1,7 @@
 package com.gkhnakbs.gadynamicisland
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -10,6 +11,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -30,6 +34,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -40,9 +45,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,6 +56,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -78,6 +85,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -94,11 +102,17 @@ import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.HardwareTelemetryMan
 import com.gkhnakbs.gadynamicisland.core.ui.island.media.IslandMediaControllerManager
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.ChargingBatteryGlyph
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.DynamicColorAudioWaveform
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.DynamicIslandHost
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandMotionTuning
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.MotionTuningConfig
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.ObsidianSymbol
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.ObsidianSymbolGlyph
 import com.gkhnakbs.gadynamicisland.core.ui.island.ui.SteppedTorchBarsControl
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.formatCallDurationTabular
 import com.gkhnakbs.gadynamicisland.ui.theme.GADynamicIslandTheme
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
@@ -141,6 +155,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
 }
 
 @Immutable
@@ -173,6 +192,7 @@ fun IslandControlPanelScreen(
 
     val isServiceConnected by IslandServiceBridge.isServiceConnected.collectAsStateWithLifecycle()
     val isNotificationConnected by IslandServiceBridge.isNotificationListenerConnected.collectAsStateWithLifecycle()
+    val showIdlePill by IslandServiceBridge.showIdlePillFlow.collectAsStateWithLifecycle()
 
     var hasAccessibilityPerm by remember {
         mutableStateOf(IslandServiceBridge.hasAccessibilityPermissionInSettings(context))
@@ -185,6 +205,7 @@ fun IslandControlPanelScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    IslandServiceBridge.initPreferences(context)
                     hasAccessibilityPerm = IslandServiceBridge.hasAccessibilityPermissionInSettings(context)
                     hasNotificationPerm = IslandServiceBridge.hasNotificationListenerPermissionInSettings(context)
                     if (hasNotificationPerm && !IslandServiceBridge.isNotificationListenerConnected.value) {
@@ -240,7 +261,34 @@ fun IslandControlPanelScreen(
     }
 
     var showCalibrationDrawer by remember { mutableStateOf(false) }
+    var showMotionDebugPanel by remember { mutableStateOf(false) }
+    var titleTapCount by remember { mutableIntStateOf(0) }
+    var lastTitleTapMs by remember { mutableLongStateOf(0L) }
     var selectedBottomTab by remember { mutableIntStateOf(0) }
+
+    val hostView = LocalView.current
+    val currentIslandUiState by orchestrator.uiState.collectAsStateWithLifecycle()
+    val shouldHideSystemStatusBar =
+        (currentIslandUiState as? IslandUiState.Expanded)?.payload is IslandPayload.IncomingCall
+
+    DisposableEffect(hostView, shouldHideSystemStatusBar) {
+        val activityWindow = (context as? Activity)?.window
+        val controller = activityWindow?.let { WindowCompat.getInsetsController(it, hostView) }
+        if (controller != null) {
+            if (shouldHideSystemStatusBar) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            }
+        }
+        onDispose {
+            if (shouldHideSystemStatusBar) {
+                controller?.show(WindowInsetsCompat.Type.statusBars())
+            }
+        }
+    }
 
     // Yalnızca erişilebilirlik izni hiç verilmemişken (saf önizleme modunda) demo medya durumunu yükle
     LaunchedEffect(hasAccessibilityPerm, isServiceConnected) {
@@ -274,7 +322,21 @@ fun IslandControlPanelScreen(
                 isCalibrationOpen = showCalibrationDrawer,
                 serviceState = overallConnState,
                 onToggleCalibration = { showCalibrationDrawer = !showCalibrationDrawer },
-                onResetIsland = { orchestrator.clearAll() }
+                onResetIsland = { orchestrator.clearAll() },
+                onSecretTitleTap = {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTitleTapMs > 1200L) {
+                        titleTapCount = 1
+                    } else {
+                        titleTapCount += 1
+                    }
+                    lastTitleTapMs = now
+                    if (titleTapCount >= 5) {
+                        titleTapCount = 0
+                        showMotionDebugPanel = !showMotionDebugPanel
+                        IslandDiagnostics.isEnabled = showMotionDebugPanel
+                    }
+                }
             )
         },
         bottomBar = {
@@ -305,6 +367,19 @@ fun IslandControlPanelScreen(
         ) {
             Spacer(modifier = Modifier.height(4.dp))
 
+            AnimatedVisibility(
+                visible = showMotionDebugPanel,
+                enter = expandVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                exit = shrinkVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut()
+            ) {
+                MotionDebugPanelCard(
+                    onClose = {
+                        showMotionDebugPanel = false
+                        IslandDiagnostics.isEnabled = false
+                    }
+                )
+            }
+
             // =====================================================================
             // HERO SPEC HEADER & LIVE INTERACTIVE ISLAND STAGE
             // =====================================================================
@@ -333,6 +408,37 @@ fun IslandControlPanelScreen(
                     }
                 }
             )
+
+            // Idle Pill visibility setting (Phase 2: visible by default, zero frames & zero wakeups)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(ObsidianRadius.ShapeBento20)
+                    .background(ObsidianColors.SurfaceContainerLow)
+                    .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeBento20)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Boşta Kapsül (Idle Pill)",
+                        color = ObsidianColors.OnSurface,
+                        style = ObsidianTypography.BodyMd
+                    )
+                    Text(
+                        text = "Kamera etrafında görünür • 0 kare / 0 uyandırma",
+                        color = ObsidianColors.OnSurfaceVariant,
+                        style = ObsidianTypography.LabelSm
+                    )
+                }
+                Switch(
+                    checked = showIdlePill,
+                    onCheckedChange = { enabled ->
+                        IslandServiceBridge.setShowIdlePill(context, enabled)
+                    }
+                )
+            }
 
             // =====================================================================
             // SECTION A: MORPHING PRIMITIVES (RESTING & MINIMAL)
@@ -363,13 +469,7 @@ fun IslandControlPanelScreen(
                 onSampleHardwareCharging = {
                     val snapshot = HardwareTelemetryManager.sampleCurrentChargingState(context)
                     orchestrator.postTransientAlert(
-                        IslandPayload.TransientSystemAlert(
-                            id = "hw_charge_${System.currentTimeMillis()}",
-                            title = snapshot.title,
-                            subtitle = snapshot.subtitle,
-                            badgeText = snapshot.badgeText,
-                            accentColor = snapshot.accentColor
-                        )
+                        HardwareTelemetryManager.buildChargingAlert(snapshot)
                     )
                 }
             )
@@ -387,12 +487,14 @@ fun IslandControlPanelScreen(
 // ============================================================================
 // TOP APP BAR (Stitch Header: Glowing #00F5A0 Dot + Component States + Tune/Avatar)
 // ============================================================================
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ObsidianSpecTopAppBar(
     isCalibrationOpen: Boolean,
     serviceState: IslandServiceBridge.ServiceConnectionState,
     onToggleCalibration: () -> Unit,
-    onResetIsland: () -> Unit
+    onResetIsland: () -> Unit,
+    onSecretTitleTap: () -> Unit = {}
 ) {
     val (statusColor, statusBadgeLabel) = when (serviceState) {
         IslandServiceBridge.ServiceConnectionState.CONNECTED ->
@@ -406,7 +508,7 @@ private fun ObsidianSpecTopAppBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(ObsidianColors.Surface.copy(alpha = 0.90f))
-            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility)
     ) {
         Row(
             modifier = Modifier
@@ -430,7 +532,12 @@ private fun ObsidianSpecTopAppBar(
                     color = ObsidianColors.OnSurface,
                     style = ObsidianTypography.HeadlineSm,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable(
+                        interactionSource = null,
+                        indication = null,
+                        onClick = onSecretTitleTap
+                    )
                 )
                 Box(
                     modifier = Modifier
@@ -524,6 +631,248 @@ private fun ObsidianSpecTopAppBar(
                         )
                     )
                 )
+        )
+    }
+}
+
+// ============================================================================
+// HIDDEN MOTION DEBUG PANEL (5-Tap "Component States" Title)
+// ============================================================================
+@Composable
+private fun MotionDebugPanelCard(
+    onClose: () -> Unit
+) {
+    val config by IslandMotionTuning.config.collectAsStateWithLifecycle()
+    var diagnosticsTick by remember { mutableIntStateOf(0) }
+    var diagSummary by remember { mutableStateOf(IslandDiagnostics.snapshotSummary("live")) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            diagSummary = IslandDiagnostics.snapshotSummary("live")
+            diagnosticsTick++
+            delay(500L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ObsidianRadius.ShapeBento20)
+            .background(ObsidianColors.SurfaceContainerLow)
+            .border(1.dp, ObsidianColors.PrimaryContainer.copy(alpha = 0.35f), ObsidianRadius.ShapeBento20)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Motion Debug Panel",
+                color = ObsidianColors.PrimaryContainer,
+                style = ObsidianTypography.HeadlineSm
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(ObsidianRadius.ShapeCapsule)
+                        .background(ObsidianColors.SurfaceContainerHigh)
+                        .clickable { IslandMotionTuning.reset() }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "Sıfırla",
+                        color = ObsidianColors.OnSurface,
+                        style = ObsidianTypography.LabelSm
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(ObsidianRadius.ShapeCapsule)
+                        .background(ObsidianColors.ErrorContainer)
+                        .clickable(onClick = onClose)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "Kapat",
+                        color = ObsidianColors.OnErrorContainer,
+                        style = ObsidianTypography.LabelSm
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Ağır Çekim (0.1x Slow-Mo)",
+                color = ObsidianColors.OnSurface,
+                style = ObsidianTypography.BodyMd
+            )
+            Switch(
+                checked = config.slowMotionEnabled,
+                onCheckedChange = { enabled ->
+                    IslandMotionTuning.update { it.copy(slowMotionEnabled = enabled) }
+                }
+            )
+        }
+
+        MotionDebugSliderRow(
+            label = "Expand Damping",
+            valueText = "%.2f".format(config.expandDamping),
+            value = config.expandDamping,
+            range = 0.40f..1.20f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(expandDamping = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Expand Stiffness",
+            valueText = "%.0f".format(config.expandStiffness),
+            value = config.expandStiffness,
+            range = 100f..700f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(expandStiffness = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Collapse Damping",
+            valueText = "%.2f".format(config.collapseDamping),
+            value = config.collapseDamping,
+            range = 0.40f..1.20f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(collapseDamping = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Collapse Stiffness",
+            valueText = "%.0f".format(config.collapseStiffness),
+            value = config.collapseStiffness,
+            range = 100f..700f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(collapseStiffness = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Compact Damping",
+            valueText = "%.2f".format(config.compactDamping),
+            value = config.compactDamping,
+            range = 0.40f..1.20f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(compactDamping = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Compact Stiffness",
+            valueText = "%.0f".format(config.compactStiffness),
+            value = config.compactStiffness,
+            range = 100f..700f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(compactStiffness = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Width Lead (ms)",
+            valueText = "${config.widthLeadDelayMs} ms",
+            value = config.widthLeadDelayMs.toFloat(),
+            range = 0f..60f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(widthLeadDelayMs = v.roundToInt()) } }
+        )
+        MotionDebugSliderRow(
+            label = "Outgoing Fade (ms)",
+            valueText = "${config.outgoingFadeDurationMs} ms",
+            value = config.outgoingFadeDurationMs.toFloat(),
+            range = 40f..250f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(outgoingFadeDurationMs = v.roundToInt()) } }
+        )
+        MotionDebugSliderRow(
+            label = "Incoming Reveal (%)",
+            valueText = "${(config.incomingRevealStartFraction * 100f).roundToInt()}%",
+            value = config.incomingRevealStartFraction,
+            range = 0f..0.60f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(incomingRevealStartFraction = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Incoming Blur (dp)",
+            valueText = "%.1f dp".format(config.incomingBlurMaxDp),
+            value = config.incomingBlurMaxDp,
+            range = 0f..12f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(incomingBlurMaxDp = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Compact Width Scale",
+            valueText = "%.2fx".format(config.compactWidthScale),
+            value = config.compactWidthScale,
+            range = 0.80f..1.45f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(compactWidthScale = v) } }
+        )
+        MotionDebugSliderRow(
+            label = "Expanded Height Scale",
+            valueText = "%.2fx".format(config.expandedHeightScale),
+            value = config.expandedHeightScale,
+            range = 0.60f..1.25f,
+            onValueChange = { v -> IslandMotionTuning.update { it.copy(expandedHeightScale = v) } }
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = diagSummary,
+                color = ObsidianColors.OnSurfaceVariant,
+                style = ObsidianTypography.LabelSmTabular,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .clip(ObsidianRadius.ShapeCapsule)
+                    .background(ObsidianColors.SurfaceContainerHigh)
+                    .clickable {
+                        IslandDiagnostics.reset()
+                        diagSummary = IslandDiagnostics.snapshotSummary("live")
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "Sayaç 0",
+                    color = ObsidianColors.SecondaryContainer,
+                    style = ObsidianTypography.LabelSm
+                )
+            }
+        }
+        // Keep lint happy if diagnosticsTick is used solely to inspect updates
+        if (diagnosticsTick < 0) Spacer(modifier = Modifier.size(0.dp))
+    }
+}
+
+@Composable
+private fun MotionDebugSliderRow(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = label,
+                color = ObsidianColors.OnSurfaceVariant,
+                style = ObsidianTypography.LabelSm
+            )
+            Text(
+                text = valueText,
+                color = ObsidianColors.OnSurface,
+                style = ObsidianTypography.LabelSmTabular
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = ObsidianColors.PrimaryContainer,
+                activeTrackColor = ObsidianColors.PrimaryContainer,
+                inactiveTrackColor = ObsidianColors.SurfaceContainerHighest
+            ),
+            modifier = Modifier.height(24.dp)
         )
     }
 }
@@ -1933,109 +2282,279 @@ private fun MultiSegmentDeliverySpecCard(
 private fun ActiveVoipCallSpecCard(
     orchestrator: IslandEventOrchestrator
 ) {
+    val context = LocalContext.current
     var isSpeakerOn by remember { mutableStateOf(false) }
 
-    val syncCallToIsland = {
-        val callPayload = IslandPayload.IncomingCall(
-            id = "spec_call_card",
-            callerName = "Ahmet Yılmaz",
+    val buildActiveCallPayload = { speakerOn: Boolean ->
+        IslandPayload.IncomingCall(
+            id = "spec_call_active",
+            callerName = "Alex Morgan",
+            appName = "Telefon",
+            statusText = if (speakerOn) "Hoparlör Açık" else "Görüşme Aktif",
+            isOngoing = true,
+            isSpeakerphoneOn = speakerOn,
+            callStartEpochMillis = System.currentTimeMillis() - 252_000L,
+            accentColor = ObsidianColors.CallAcceptGreen,
+            autoExpandOnArrival = false
+        )
+    }
+
+    val syncActiveCallToIsland = { expand: Boolean ->
+        val payload = buildActiveCallPayload(isSpeakerOn)
+        orchestrator.updateCall(payload)
+        if (expand) {
+            orchestrator.expandPayload(payload.id)
+        } else {
+            orchestrator.collapseToCompact()
+        }
+    }
+
+    val buildIncomingCallPayload = {
+        IslandPayload.IncomingCall(
+            id = "spec_call_incoming",
+            callerName = "Sarah Chen",
             appName = "Telefon",
             statusText = "Gelen Arama • Çalıyor...",
             isOngoing = false,
             isSpeakerphoneOn = false,
-            accentColor = ObsidianColors.PrimaryContainer
+            accentColor = ObsidianColors.CallAcceptGreen,
+            autoExpandOnArrival = true
         )
-        orchestrator.updateCall(callPayload)
-        orchestrator.expandPayload(callPayload.id)
     }
 
-    Row(
+    val syncIncomingCallToIsland = { expand: Boolean ->
+        val payload = buildIncomingCallPayload()
+        orchestrator.updateCall(payload)
+        if (expand) {
+            orchestrator.expandPayload(payload.id)
+        } else {
+            orchestrator.collapseToCompact()
+        }
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(ObsidianRadius.ShapeExpanded36)
-            .background(ObsidianColors.VoidBase)
-            .border(1.dp, ObsidianColors.SubtleWhite10, ObsidianRadius.ShapeExpanded36)
-            .clickable { syncCallToIsland() }
-            .padding(20.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .clip(ObsidianRadius.ShapeBento24)
+            .background(ObsidianColors.SurfaceContainerLow)
+            .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeBento24)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 01 • Active Call Showcase
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Avatar with #00F5A0 Ring
+            Text(
+                text = "01 • Active Call",
+                color = ObsidianColors.OnSurface,
+                style = ObsidianTypography.LabelMd
+            )
             Box(
                 modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
+                    .clip(ObsidianRadius.ShapeCapsule)
                     .background(ObsidianColors.SurfaceContainerHigh)
-                    .border(2.dp, ObsidianColors.PrimaryContainer, CircleShape),
-                contentAlignment = Alignment.Center
+                    .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeCapsule)
+                    .clickable { syncActiveCallToIsland(false) }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             ) {
                 Text(
-                    text = "AY",
-                    color = ObsidianColors.PrimaryContainer,
-                    style = ObsidianTypography.TitleMd
+                    text = "Compact",
+                    color = ObsidianColors.CallCompactGreen,
+                    style = ObsidianTypography.LabelSmTabular
                 )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Ahmet Yılmaz",
-                    color = ObsidianColors.OnSurface,
-                    style = ObsidianTypography.TitleMd
-                )
-                LiveCallDurationLabel()
             }
         }
 
         Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(ObsidianRadius.ShapeCapsule)
+                .background(ObsidianColors.VoidBase)
+                .border(1.dp, ObsidianColors.SubtleWhite10, ObsidianRadius.ShapeCapsule)
+                .clickable { syncActiveCallToIsland(true) }
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            DynamicColorAudioWaveform(
-                accentColor = ObsidianColors.PrimaryContainer,
-                isPlaying = true,
-                modifier = Modifier.size(width = 24.dp, height = 18.dp)
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(ObsidianMetrics.ExpandedCallAvatarSize)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.CallAvatarPastelBlue),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "AM",
+                        color = ObsidianColors.VoidBase,
+                        style = ObsidianTypography.CallAvatarInitialsExpanded
+                    )
+                }
 
-            // Hoparlör Açık Yanıtlama / Hoparlör Butonu
+                Column(verticalArrangement = Arrangement.Center) {
+                    LiveCallDurationLabel()
+                    Text(
+                        text = "Alex Morgan",
+                        color = Color.White,
+                        style = ObsidianTypography.CallCallerNameExpanded
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(ObsidianMetrics.ExpandedCallActionSpacing)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(ObsidianMetrics.ExpandedCallActionSize)
+                        .clip(CircleShape)
+                        .background(
+                            if (isSpeakerOn) Color.White else ObsidianColors.CallSpeakerInactiveBg
+                        )
+                        .clickable {
+                            val next = !isSpeakerOn
+                            isSpeakerOn = next
+                            if (orchestrator.currentCall?.id == "spec_call_active") {
+                                orchestrator.updateCall(buildActiveCallPayload(next))
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.VOLUME_UP,
+                        tint = if (isSpeakerOn) ObsidianColors.VoidBase else Color.White,
+                        size = 20.dp
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(ObsidianMetrics.ExpandedCallActionSize)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.CallDeclineRed)
+                        .clickable { orchestrator.updateCall(null) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.CALL_END,
+                        tint = Color.White,
+                        size = 20.dp
+                    )
+                }
+            }
+        }
+
+        // 07 • Incoming Call Showcase
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "07 • Incoming Call",
+                color = ObsidianColors.OnSurface,
+                style = ObsidianTypography.LabelMd
+            )
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (isSpeakerOn) {
-                            ObsidianColors.PrimaryContainer
-                        } else {
-                            ObsidianColors.SurfaceContainerHighest
-                        }
-                    )
-                    .clickable { isSpeakerOn = !isSpeakerOn },
-                contentAlignment = Alignment.Center
+                    .clip(ObsidianRadius.ShapeCapsule)
+                    .background(ObsidianColors.SurfaceContainerHigh)
+                    .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeCapsule)
+                    .clickable { syncIncomingCallToIsland(false) }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             ) {
-                ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.VOLUME_UP,
-                    tint = if (isSpeakerOn) ObsidianColors.OnPrimaryContainer else ObsidianColors.OnSurface,
-                    size = 20.dp
+                Text(
+                    text = "Compact",
+                    color = ObsidianColors.CallAcceptGreen,
+                    style = ObsidianTypography.LabelSmTabular
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(ObsidianRadius.ShapeCapsule)
+                .background(ObsidianColors.VoidBase)
+                .border(1.dp, ObsidianColors.SubtleWhite10, ObsidianRadius.ShapeCapsule)
+                .clickable { syncIncomingCallToIsland(true) }
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(ObsidianMetrics.ExpandedCallAvatarSize)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.CallAvatarPastelBlue),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "SC",
+                        color = ObsidianColors.VoidBase,
+                        style = ObsidianTypography.CallAvatarInitialsExpanded
+                    )
+                }
+
+                Text(
+                    text = "Sarah Chen",
+                    color = Color.White,
+                    style = ObsidianTypography.CallCallerNameExpanded
                 )
             }
 
-            // End Call Button (#FF5449)
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(ObsidianColors.Error)
-                    .clickable { orchestrator.updateCall(null) },
-                contentAlignment = Alignment.Center
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(ObsidianMetrics.ExpandedCallActionSpacing)
             ) {
-                ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.CALL_END,
-                    tint = ObsidianColors.VoidBase,
-                    size = 20.dp
-                )
+                Box(
+                    modifier = Modifier
+                        .size(ObsidianMetrics.ExpandedCallActionSize)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.CallDeclineRed)
+                        .clickable { orchestrator.updateCall(null) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.CALL_END,
+                        tint = Color.White,
+                        size = 20.dp
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(ObsidianMetrics.ExpandedCallActionSize)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.CallAcceptGreen)
+                        .clickable {
+                            val incoming = buildIncomingCallPayload()
+                            orchestrator.updateCall(incoming)
+                            IslandServiceBridge.dispatchAnswerCall(
+                                context = context,
+                                call = incoming,
+                                enableSpeakerphone = false
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.CALL,
+                        tint = Color.White,
+                        size = 20.dp
+                    )
+                }
             }
         }
     }
@@ -2043,7 +2562,7 @@ private fun ActiveVoipCallSpecCard(
 
 @Composable
 private fun LiveCallDurationLabel() {
-    val elapsedSecState = remember { mutableLongStateOf(84L) }
+    val elapsedSecState = remember { mutableLongStateOf(252L) }
 
     LaunchedEffect(Unit) {
         while (isActive) {
@@ -2054,16 +2573,13 @@ private fun LiveCallDurationLabel() {
 
     val secs by elapsedSecState
     val formatted = remember(secs) {
-        "WhatsApp Audio • %02d:%02d".format(secs / 60L, secs % 60L)
+        formatCallDurationTabular(secs)
     }
 
     Text(
         text = formatted,
-        color = ObsidianColors.PrimaryContainer,
-        style = ObsidianTypography.LabelSmTabular.copy(
-            fontSize = 12.sp,
-            letterSpacing = 0.sp
-        )
+        color = ObsidianColors.CallAcceptGreen,
+        style = ObsidianTypography.CallDurationExpandedTabular
     )
 }
 
@@ -2943,7 +3459,7 @@ private fun TransientAlertsSection(
             }
         }
 
-        // 2. Super-Fast Charging Pill ("Turbo Şarj • 28W" • "84% • 22 dk")
+        // 2. Stitch 04. Charge Compact Pill ("Şarj Oluyor" • "84%" + battery fill glyph)
         TransientPillContainer(
             onClick = onSampleHardwareCharging
         ) {
@@ -2953,21 +3469,31 @@ private fun TransientAlertsSection(
             ) {
                 ObsidianSymbolGlyph(
                     symbol = ObsidianSymbol.BOLT,
-                    tint = ObsidianColors.PrimaryContainer,
-                    size = 18.dp
+                    tint = ObsidianColors.ChargingGreen,
+                    size = 16.dp
                 )
                 Text(
-                    text = "Turbo Şarj • 28W",
-                    color = ObsidianColors.OnSurface,
-                    style = ObsidianTypography.LabelMdTabular
+                    text = "Şarj Oluyor",
+                    color = Color.White,
+                    style = ObsidianTypography.ChargingCompactLabel
                 )
             }
 
-            Text(
-                text = "84% • 22 dk",
-                color = ObsidianColors.PrimaryContainer,
-                style = ObsidianTypography.LabelMdTabular
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = "84%",
+                    color = ObsidianColors.ChargingGreen,
+                    style = ObsidianTypography.ChargingCompactPercentTabular
+                )
+                ChargingBatteryGlyph(
+                    batteryPercent = 84,
+                    tint = ObsidianColors.ChargingGreen,
+                    modifier = Modifier.size(width = 20.dp, height = 11.dp)
+                )
+            }
         }
 
         // 3. Bluetooth Spatial Audio & Battery Pill ("Galaxy Buds" • "95%")

@@ -3,6 +3,9 @@ package com.gkhnakbs.gadynamicisland
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
 import com.gkhnakbs.gadynamicisland.core.ui.island.notification.RichNotificationParser
 import com.gkhnakbs.gadynamicisland.core.ui.island.notification.SmsOtpReceiver
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
+import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.extractCompactSenderLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -181,5 +184,116 @@ class OtpCaptureConsistencyTest {
         assertTrue(IslandServiceBridge.shouldAcceptOtp("914028", nowRealtimeMs = 2000L))
         // t=8000ms: Süre penceresi geçtikten sonra "Kodu tekrar gönder" ile aynı kod gelirse kabul edilir
         assertTrue(IslandServiceBridge.shouldAcceptOtp("914028", nowRealtimeMs = 8000L))
+    }
+
+    @Test
+    fun `resolveMessageSenderLabel prefers real person or brand and never shows Messages app name`() {
+        assertEquals(
+            "Ahmet Yılmaz",
+            parser.resolveMessageSenderLabel(
+                title = "Messages",
+                messagingSender = "Ahmet Yılmaz",
+                appLabel = "Messages"
+            )
+        )
+        assertEquals(
+            "Zeynep Kaya",
+            parser.resolveMessageSenderLabel(
+                title = "Google Messages",
+                peopleSender = "Zeynep Kaya",
+                appLabel = "Google Messages"
+            )
+        )
+        assertEquals(
+            "GARANTI",
+            parser.resolveMessageSenderLabel(
+                title = "2 new messages",
+                inboxOrTickerSender = "GARANTI",
+                appLabel = "Messages"
+            )
+        )
+        assertEquals(
+            "Instagram",
+            parser.resolveMessageSenderLabel(
+                title = "Messages",
+                bodyBrand = SmsOtpReceiver.extractBrandFromBody("Instagram doğrulama kodunuz: 482 910").orEmpty(),
+                appLabel = "Messages"
+            )
+        )
+        assertEquals(
+            "Ziraat Bankası",
+            parser.resolveMessageSenderLabel(
+                title = "4747",
+                bodyBrand = SmsOtpReceiver.extractBrandFromBody("[Ziraat Bankası] Doğrulama kodunuz: 482910").orEmpty(),
+                appLabel = "Messages"
+            )
+        )
+        assertEquals(
+            "Microsoft",
+            SmsOtpReceiver.extractBrandFromBody("Your Microsoft account one-time password is 904128")
+        )
+        assertEquals(
+            "Google",
+            SmsOtpReceiver.extractBrandFromBody("G-591024 is your Google VERIFICATION CODE.")
+        )
+        assertEquals(
+            "Garanti BBVA",
+            parser.resolveMessageSenderLabel(
+                title = "Doğrulama Kodu",
+                appLabel = "Garanti BBVA"
+            )
+        )
+        assertEquals(
+            "SMS",
+            parser.resolveMessageSenderLabel(
+                title = "Messages",
+                appLabel = "Messages"
+            )
+        )
+        assertEquals("SMS", extractCompactSenderLabel("Messages"))
+        assertEquals("SMS", extractCompactSenderLabel("Mesajlar"))
+    }
+
+    @Test
+    fun `dual-source OTP enriches short numeric sender with richer brand label in-place`() {
+        IslandServiceBridge.resetOtpDeduplicationForTest()
+        IslandServiceBridge.orchestrator.clearAll()
+        try {
+            IslandServiceBridge.postOtpAlertFromDirectSms(
+                otpCode = "482910",
+                senderTitle = "3340"
+            )
+            val initial = awaitCompactAlertTitle("3340")
+            assertEquals("3340", initial)
+
+            // Bildirim birkaç ms sonra daha zengin marka/kişi adıyla geldiğinde aynı uyarıyı yerinde günceller
+            IslandServiceBridge.postOtpAlertFromNotification(
+                IslandPayload.TransientSystemAlert(
+                    id = "notif_otp_1",
+                    title = "Ziraat Bankası",
+                    subtitle = "Doğrulama Kodu • Dokunarak kopyala",
+                    badgeText = "482910",
+                    copyableText = "482910"
+                )
+            )
+            val enriched = awaitCompactAlertTitle("Ziraat Bankası")
+            assertEquals("Ziraat Bankası", enriched)
+        } finally {
+            IslandServiceBridge.orchestrator.clearAll()
+            IslandServiceBridge.resetOtpDeduplicationForTest()
+        }
+    }
+
+    private fun awaitCompactAlertTitle(expectedTitle: String, timeoutMs: Long = 1000L): String? {
+        val orchestrator = IslandServiceBridge.orchestrator
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val alert = (orchestrator.uiState.value as? IslandUiState.Compact)
+                ?.payload as? IslandPayload.TransientSystemAlert
+            if (alert?.title == expectedTitle) return alert.title
+            Thread.sleep(10L)
+        }
+        return ((orchestrator.uiState.value as? IslandUiState.Compact)
+            ?.payload as? IslandPayload.TransientSystemAlert)?.title
     }
 }

@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandServiceBridge
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.TelephonyControlActions
+import com.gkhnakbs.gadynamicisland.core.ui.island.notification.DirectCallSessionArbiter
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandEventOrchestrator
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandPayload
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
@@ -45,7 +46,8 @@ data class ChargingTelemetrySnapshot(
     val title: String,
     val subtitle: String,
     val badgeText: String,
-    val accentColor: Color
+    val accentColor: Color,
+    val chargeTimeRemainingMs: Long = -1L
 )
 
 /**
@@ -68,8 +70,10 @@ class HardwareTelemetryManager(
     private var isReceiverRegistered = false
     private var isTelephonyCallbackRegistered = false
     private var isCommDeviceListenerRegistered = false
+    private var isAudioModeListenerRegistered = false
     private var callStateCallback: TelephonyCallback? = null
     private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+    private var audioModeListener: AudioManager.OnModeChangedListener? = null
     private var powerSampleJob: Job? = null
 
     @Volatile
@@ -90,6 +94,9 @@ class HardwareTelemetryManager(
 
                 Intent.ACTION_POWER_DISCONNECTED -> {
                     powerSampleJob?.cancel()
+                    orchestrator.clearTransientAlertIf {
+                        it.id.startsWith(CHARGING_ALERT_ID_PREFIX)
+                    }
                 }
 
                 ACTION_BLUETOOTH_BATTERY_LEVEL_CHANGED -> {
@@ -120,6 +127,10 @@ class HardwareTelemetryManager(
                 ACTION_INTERNAL_RINGER_MODE_CHANGED -> {
                     handleRingerModeChanged(intent, isInitialStickyBroadcast)
                 }
+
+                TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
+                    handleDirectPhoneStateBroadcast(intent, isInitialStickyBroadcast)
+                }
             }
         }
     }
@@ -128,12 +139,14 @@ class HardwareTelemetryManager(
         torchController.start()
         ensureTelephonyCallbackRegistered()
         registerCommunicationDeviceListener()
+        registerAudioModeListener()
         if (isReceiverRegistered) return
 
         lastReportedRingerMode = runCatching { audioManager?.ringerMode ?: -1 }.getOrDefault(-1)
         seedAlreadyConnectedBluetoothAudio()
 
         val filter = IntentFilter().apply {
+            priority = 999
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
             addAction(ACTION_BLUETOOTH_BATTERY_LEVEL_CHANGED)
@@ -144,6 +157,7 @@ class HardwareTelemetryManager(
             addAction(ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED)
             addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
             addAction(ACTION_INTERNAL_RINGER_MODE_CHANGED)
+            addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
         }
 
         // Sistem donanım yayınlarını alabilmek için RECEIVER_EXPORTED bayrağı kullanılır
@@ -176,6 +190,13 @@ class HardwareTelemetryManager(
             }
             commDeviceListener = null
             isCommDeviceListenerRegistered = false
+        }
+        if (isAudioModeListenerRegistered) {
+            audioModeListener?.let { listener ->
+                runCatching { audioManager?.removeOnModeChangedListener(listener) }
+            }
+            audioModeListener = null
+            isAudioModeListenerRegistered = false
         }
         if (!isReceiverRegistered) return
         runCatching { context.unregisterReceiver(hardwareReceiver) }
@@ -216,6 +237,41 @@ class HardwareTelemetryManager(
         }
     }
 
+    private fun registerAudioModeListener() {
+        if (isAudioModeListenerRegistered) return
+        val am = audioManager ?: return
+        val listener = AudioManager.OnModeChangedListener { mode ->
+            IslandServiceBridge.onSystemAudioModeChanged(context, mode)
+        }
+        runCatching {
+            am.addOnModeChangedListener(context.mainExecutor, listener)
+            audioModeListener = listener
+            isAudioModeListenerRegistered = true
+        }
+    }
+
+    private fun handleDirectPhoneStateBroadcast(intent: Intent, isSticky: Boolean) {
+        if (isSticky) return
+        val callState = when (intent.getStringExtra(TelephonyManager.EXTRA_STATE)) {
+            TelephonyManager.EXTRA_STATE_RINGING -> TelephonyManager.CALL_STATE_RINGING
+            TelephonyManager.EXTRA_STATE_OFFHOOK -> TelephonyManager.CALL_STATE_OFFHOOK
+            TelephonyManager.EXTRA_STATE_IDLE -> TelephonyManager.CALL_STATE_IDLE
+            else -> return
+        }
+        @Suppress("DEPRECATION")
+        val phoneNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val subscriptionId = DirectCallSessionArbiter.extractSubscriptionId(intent)
+        IslandServiceBridge.onDirectTelephonyCallState(
+            context = context,
+            callState = callState,
+            rawPhoneNumber = phoneNumber,
+            isInitialCallback = false,
+            subscriptionId = subscriptionId
+        )
+    }
+
     private inner class IslandTelephonyCallback :
         TelephonyCallback(),
         TelephonyCallback.CallStateListener {
@@ -245,16 +301,7 @@ class HardwareTelemetryManager(
             // USB-PD / PPS hızlı şarj akım müzakeresinin oturması için 350ms bekle
             delay(350L)
             val snapshot = sampleCurrentChargingState()
-            orchestrator.postTransientAlert(
-                IslandPayload.TransientSystemAlert(
-                    id = "hw_charge_${System.currentTimeMillis()}",
-                    title = snapshot.title,
-                    subtitle = snapshot.subtitle,
-                    badgeText = snapshot.badgeText,
-                    durationMillis = 3800L,
-                    accentColor = snapshot.accentColor
-                )
-            )
+            orchestrator.postTransientAlert(buildChargingAlert(snapshot))
         }
     }
 
@@ -273,7 +320,8 @@ class HardwareTelemetryManager(
         maxVoltageUv: Int = 0,
         pluggedType: Int = BatteryManager.BATTERY_PLUGGED_AC,
         batteryLevel: Int = 80,
-        batteryScale: Int = 100
+        batteryScale: Int = 100,
+        chargeTimeRemainingMs: Long = -1L
     ): ChargingTelemetrySnapshot = Companion.computeChargingTelemetry(
         currentNowRaw = currentNowRaw,
         voltageRaw = voltageRaw,
@@ -281,7 +329,8 @@ class HardwareTelemetryManager(
         maxVoltageUv = maxVoltageUv,
         pluggedType = pluggedType,
         batteryLevel = batteryLevel,
-        batteryScale = batteryScale
+        batteryScale = batteryScale,
+        chargeTimeRemainingMs = chargeTimeRemainingMs
     )
 
     /**
@@ -492,8 +541,45 @@ class HardwareTelemetryManager(
             }
         }
 
+        const val CHARGING_ALERT_ID_PREFIX = IslandPayload.TransientSystemAlert.CHARGING_ALERT_ID_PREFIX
         private const val EXTRA_MAX_CHARGING_CURRENT = "max_charging_current"
         private const val EXTRA_MAX_CHARGING_VOLTAGE = "max_charging_voltage"
+
+        fun buildChargingAlert(
+            snapshot: ChargingTelemetrySnapshot,
+            id: String = "${CHARGING_ALERT_ID_PREFIX}${System.currentTimeMillis()}"
+        ): IslandPayload.TransientSystemAlert {
+            return IslandPayload.TransientSystemAlert(
+                id = id,
+                title = snapshot.title,
+                subtitle = snapshot.subtitle,
+                badgeText = snapshot.badgeText,
+                batteryPercent = snapshot.batteryPercent,
+                durationMillis = 4000L,
+                accentColor = snapshot.accentColor
+            )
+        }
+
+        internal fun formatChargeTimeRemaining(
+            chargeTimeRemainingMs: Long,
+            batteryPercent: Int,
+            roundedWatts: Int
+        ): String {
+            return when {
+                batteryPercent >= 100 -> "Tam dolu"
+                chargeTimeRemainingMs > 0L -> {
+                    val totalMinutes = (chargeTimeRemainingMs / 60_000L).coerceAtLeast(1L)
+                    if (totalMinutes >= 60L) {
+                        val hours = totalMinutes / 60L
+                        val minutes = totalMinutes % 60L
+                        if (minutes == 0L) "Dolmasına $hours sa" else "Dolmasına $hours sa $minutes dk"
+                    } else {
+                        "Dolmasına $totalMinutes dk"
+                    }
+                }
+                else -> "${roundedWatts}W Güç"
+            }
+        }
 
         fun sampleCurrentChargingState(
             context: Context,
@@ -516,6 +602,9 @@ class HardwareTelemetryManager(
             val currentNowRaw = runCatching {
                 batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
             }.getOrDefault(0)
+            val chargeTimeRemainingMs = runCatching {
+                batteryManager?.computeChargeTimeRemaining() ?: -1L
+            }.getOrDefault(-1L)
 
             return computeChargingTelemetry(
                 currentNowRaw = currentNowRaw,
@@ -524,7 +613,8 @@ class HardwareTelemetryManager(
                 maxVoltageUv = maxChargingVoltageUv,
                 pluggedType = plugged,
                 batteryLevel = level,
-                batteryScale = scale
+                batteryScale = scale,
+                chargeTimeRemainingMs = chargeTimeRemainingMs
             )
         }
 
@@ -535,7 +625,8 @@ class HardwareTelemetryManager(
             maxVoltageUv: Int = 0,
             pluggedType: Int = BatteryManager.BATTERY_PLUGGED_AC,
             batteryLevel: Int = 80,
-            batteryScale: Int = 100
+            batteryScale: Int = 100,
+            chargeTimeRemainingMs: Long = -1L
         ): ChargingTelemetrySnapshot {
             val batteryPct = if (batteryScale > 0) {
                 ((batteryLevel * 100f) / batteryScale.toFloat()).roundToInt().coerceIn(0, 100)
@@ -577,20 +668,27 @@ class HardwareTelemetryManager(
             val effectiveWatts = (if (rawWatts >= 1.0f) rawWatts else fallbackWatts).coerceIn(1.0f, 240.0f)
             val roundedWatts = effectiveWatts.roundToInt()
 
-            val (title, accent) = when {
-                effectiveWatts >= 25f -> "Süper Hızlı Şarj" to Color(0xFF0A84FF)
-                effectiveWatts >= 15f -> "Hızlı Şarj" to Color(0xFF30D158)
-                pluggedType == BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Kablosuz Şarj" to Color(0xFF5E5CE6)
-                else -> "Şarj Oluyor" to Color(0xFF32D74B)
+            val title = when {
+                batteryPct >= 100 -> "Şarj Dolu"
+                effectiveWatts >= 25f -> "Süper Şarj"
+                effectiveWatts >= 15f -> "Hızlı Şarj"
+                pluggedType == BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Kablosuz Şarj"
+                else -> "Şarj Oluyor"
             }
+            val subtitle = formatChargeTimeRemaining(
+                chargeTimeRemainingMs = chargeTimeRemainingMs,
+                batteryPercent = batteryPct,
+                roundedWatts = roundedWatts
+            )
 
             return ChargingTelemetrySnapshot(
                 wattage = effectiveWatts,
                 batteryPercent = batteryPct,
                 title = title,
-                subtitle = "${roundedWatts}W Güç • Pil %$batteryPct",
-                badgeText = "%$batteryPct",
-                accentColor = accent
+                subtitle = subtitle,
+                badgeText = "$batteryPct%",
+                accentColor = ObsidianColors.ChargingGreen,
+                chargeTimeRemainingMs = chargeTimeRemainingMs
             )
         }
     }

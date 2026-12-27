@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +37,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.IslandUiState
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianColors
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
@@ -53,6 +55,12 @@ import kotlin.math.roundToInt
  *   İkonların ve metinlerin bulanıklaşmaması için üst katmanda RenderEffect olmadan
  *   tam keskinlikte çizilir ve her iki kütleyle faz-atlamalı (Phase-Skipping) senkronize hareket eder.
  */
+internal fun isMetaballBridgeActive(
+    separationGapDp: Float,
+    isAnimating: Boolean,
+    detachedGapDp: Float = IslandTransitionKinematics.SPLIT_DETACHED_GAP_DP
+): Boolean = isAnimating || separationGapDp < detachedGapDp - 0.5f
+
 @Composable
 fun IslandSplitMetaballContent(
     splitState: IslandUiState.Split,
@@ -68,7 +76,13 @@ fun IslandSplitMetaballContent(
     separationGapStateProvider: ((Float) -> Unit)? = null,
     onMergeCollapseFinished: () -> Unit = {}
 ) {
+    SideEffect {
+        if (IslandDiagnostics.isEnabled) {
+            IslandDiagnostics.splitRecompositions.incrementAndGet()
+        }
+    }
     val density = LocalDensity.current
+    val motionConfig by IslandMotionTuning.config.collectAsStateWithLifecycle()
     val currentOnMergeCollapseFinished by rememberUpdatedState(onMergeCollapseFinished)
     val currentGapObserver by rememberUpdatedState(separationGapStateProvider)
     val mergedGapDp = -dropletDiameterDp.value
@@ -80,45 +94,55 @@ fun IslandSplitMetaballContent(
     var lastPairKey by remember { mutableStateOf("") }
 
     LaunchedEffect(isSplitActive, splitState.primary.id, splitState.secondary.id, mergedGapDp) {
-        if (isSplitActive) {
-            val pairKey = "${splitState.primary.id}|${splitState.secondary.id}"
-            if (lastPairKey.isNotEmpty() && lastPairKey != pairKey && separationGapDp.value > -20f) {
-                // Görev sırası değiştiğinde (Swap) veya ikincil görev değiştiğinde
-                // önce ana kapsülün içine doğru yatayda çekilip sıvı birleşme yapar
+        IslandDiagnostics.isSplitMorphRunning.value = true
+        var morphCompleted = false
+        try {
+            if (isSplitActive) {
+                val pairKey = "${splitState.primary.id}|${splitState.secondary.id}"
+                if (lastPairKey.isNotEmpty() && lastPairKey != pairKey && separationGapDp.value > -20f) {
+                    // Görev sırası değiştiğinde (Swap) veya ikincil görev değiştiğinde
+                    // önce ana kapsülün içine doğru yatayda çekilip sıvı birleşme yapar
+                    separationGapDp.animateTo(
+                        targetValue = mergedGapDp * 0.78f,
+                        animationSpec = spring(
+                            dampingRatio = 0.88f,
+                            stiffness = motionConfig.effectiveStiffness(520f)
+                        )
+                    ) {
+                        currentGapObserver?.invoke(value)
+                    }
+                }
+                lastPairKey = pairKey
+                // Ana kapsülün sağ kenarından yatayda sıvı köprüyle süzülerek kopma (iOS Elastik Yay)
                 separationGapDp.animateTo(
-                    targetValue = mergedGapDp * 0.78f,
+                    targetValue = IslandTransitionKinematics.SPLIT_DETACHED_GAP_DP,
                     animationSpec = spring(
-                        dampingRatio = 0.88f,
-                        stiffness = 520f
+                        dampingRatio = 0.68f,
+                        stiffness = motionConfig.effectiveStiffness(340f)
                     )
                 ) {
                     currentGapObserver?.invoke(value)
                 }
+            } else {
+                // İkincil durum sonlandığında (Split -> Compact / Hidden):
+                // Damla aniden silinmez, yatayda sola doğru ana kapsülün içine çekilip birleşerek kaybolur
+                separationGapDp.animateTo(
+                    targetValue = mergedGapDp,
+                    animationSpec = spring(
+                        dampingRatio = 0.86f,
+                        stiffness = motionConfig.effectiveStiffness(420f)
+                    )
+                ) {
+                    currentGapObserver?.invoke(value)
+                }
+                currentOnMergeCollapseFinished()
             }
-            lastPairKey = pairKey
-            // Ana kapsülün sağ kenarından yatayda sıvı köprüyle süzülerek kopma (iOS Elastik Yay)
-            separationGapDp.animateTo(
-                targetValue = IslandTransitionKinematics.SPLIT_DETACHED_GAP_DP,
-                animationSpec = spring(
-                    dampingRatio = 0.68f,
-                    stiffness = 340f
-                )
-            ) {
-                currentGapObserver?.invoke(value)
+            morphCompleted = true
+        } finally {
+            if (morphCompleted) {
+                IslandDiagnostics.isSplitMorphRunning.value = false
+                IslandDiagnostics.splitMorphCompletedSeq.value += 1L
             }
-        } else {
-            // İkincil durum sonlandığında (Split -> Compact / Hidden):
-            // Damla aniden silinmez, yatayda sola doğru ana kapsülün içine çekilip birleşerek kaybolur
-            separationGapDp.animateTo(
-                targetValue = mergedGapDp,
-                animationSpec = spring(
-                    dampingRatio = 0.86f,
-                    stiffness = 420f
-                )
-            ) {
-                currentGapObserver?.invoke(value)
-            }
-            currentOnMergeCollapseFinished()
         }
     }
 
@@ -162,8 +186,16 @@ fun IslandSplitMetaballContent(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    compositingStrategy = CompositingStrategy.Offscreen
-                    renderEffect = metaballRenderEffect
+                    val bridgeActive = isMetaballBridgeActive(
+                        separationGapDp = separationGapDp.value,
+                        isAnimating = separationGapDp.isRunning
+                    )
+                    compositingStrategy = if (bridgeActive) {
+                        CompositingStrategy.Offscreen
+                    } else {
+                        CompositingStrategy.Auto
+                    }
+                    renderEffect = if (bridgeActive) metaballRenderEffect else null
                 }
                 .drawWithCache {
                     val compactWidthPx = compactWidthDp.toPx()

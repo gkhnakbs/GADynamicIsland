@@ -2,6 +2,9 @@ package com.gkhnakbs.gadynamicisland.core.ui.island.ui
 
 import android.os.SystemClock
 import android.view.WindowManager
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -26,6 +29,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -39,12 +44,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -65,8 +74,10 @@ import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianRadius
 import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianTypography
 import kotlin.math.roundToInt
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Cihazın gerçek DisplayCutout (cutoutPath + boundingRectTop), statusBar yüksekliği ve ekran
@@ -97,9 +108,26 @@ internal fun rememberDynamicStatusBarTopDp(): Dp {
 fun IslandExpandedContent(
     payload: IslandPayload,
     orchestrator: IslandEventOrchestrator,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sharedOverlayActiveState: State<Boolean>? = null,
+    sharedAnchors: SharedSlotAnchors? = null
 ) {
     val topStatusBarClearanceDp = rememberDynamicStatusBarTopDp()
+    val isCallPayload = payload is IslandPayload.IncomingCall
+    val isChargePayload = (payload as? IslandPayload.TransientSystemAlert)
+        ?.let(::isChargingTransientAlert) == true
+    val deviceGeometry = rememberDeviceCutoutGeometry()
+    val callTotalHeightDp = ObsidianMetrics.computeExpandedCallTotalHeightDp(deviceGeometry.compactHeightDp)
+    val callHalfHeightDp = callTotalHeightDp * 0.5f
+    val callVerticalPadDp = ((callTotalHeightDp - ObsidianMetrics.ExpandedCallAvatarSize.value) * 0.5f)
+        .coerceAtLeast(12f).dp
+    val callStartPadDp = (callHalfHeightDp - ObsidianMetrics.ExpandedCallAvatarSize.value * 0.5f)
+        .coerceAtLeast(12f).dp
+    val callEndPadDp = (callHalfHeightDp - ObsidianMetrics.ExpandedCallActionSize.value * 0.5f)
+        .coerceAtLeast(12f).dp
+    val chargeTotalHeightDp = ObsidianMetrics.computeExpandedChargeTotalHeightDp(deviceGeometry.compactHeightDp)
+    val chargeVerticalPadDp = ((chargeTotalHeightDp - ObsidianMetrics.ExpandedChargeIconTileSize.value) * 0.5f)
+        .coerceAtLeast(16f).dp
     val mediaAccentColor = (payload as? IslandPayload.Media)?.accentColor
     // Dış siyah çerçeve (#000000) kamera deliğinin en üstünden başlarken,
     // arka plan ambiyans gradyanı (Media) kamera deliği merkezini aydınlatmadan sol albüm kapağı
@@ -108,13 +136,30 @@ fun IslandExpandedContent(
         modifier = modifier
             .fillMaxSize()
             .drawWithCache {
-                val cornerPx = ObsidianMetrics.ExpandedCornerRadius.toPx()
+                val cornerPx = when {
+                    isCallPayload -> ObsidianMetrics.ExpandedCallCornerRadius.toPx()
+                    isChargePayload -> ObsidianMetrics.ExpandedChargeCornerRadius.toPx()
+                    else -> ObsidianMetrics.ExpandedCornerRadius.toPx()
+                }
                 val cardCorner = CornerRadius(cornerPx, cornerPx)
-                val glowCenterX = (16.dp + 24.dp).toPx()
+                val glowCenterX = (ObsidianMetrics.ExpandedPerimeterPadding + 24.dp).toPx()
                 val glowCenterY = (topStatusBarClearanceDp + 30.dp).toPx()
                 val glowRadius = size.width * 0.44f
-                val ambientBrush = if (mediaAccentColor != null) {
-                    Brush.radialGradient(
+                val ambientBrush = when {
+                    isChargePayload -> Brush.radialGradient(
+                        colors = listOf(
+                            ObsidianColors.ChargingTileGlow,
+                            ObsidianColors.ChargingGreen.copy(alpha = 0.08f),
+                            Color.Transparent
+                        ),
+                        center = Offset(
+                            x = (ObsidianMetrics.ExpandedChargePadding +
+                                ObsidianMetrics.ExpandedChargeIconTileSize * 0.5f).toPx(),
+                            y = size.height * 0.5f
+                        ),
+                        radius = 44.dp.toPx()
+                    )
+                    mediaAccentColor != null -> Brush.radialGradient(
                         colors = listOf(
                             mediaAccentColor.copy(alpha = 0.22f),
                             ObsidianColors.SecondaryContainer.copy(alpha = 0.09f),
@@ -123,8 +168,7 @@ fun IslandExpandedContent(
                         center = Offset(glowCenterX, glowCenterY),
                         radius = glowRadius.coerceAtLeast(1f)
                     )
-                } else {
-                    null
+                    else -> null
                 }
                 onDrawBehind {
                     if (ambientBrush != null) {
@@ -135,41 +179,67 @@ fun IslandExpandedContent(
                     }
                 }
             }
-            .windowInsetsPadding(WindowInsets(top = topStatusBarClearanceDp))
-            .padding(
-                start = 16.dp,
-                end = 16.dp,
-                bottom = 14.dp
+            .then(
+                when {
+                    isCallPayload -> Modifier.padding(
+                        start = callStartPadDp,
+                        end = callEndPadDp,
+                        top = callVerticalPadDp,
+                        bottom = callVerticalPadDp
+                    )
+                    isChargePayload -> Modifier.padding(
+                        horizontal = ObsidianMetrics.ExpandedChargePadding,
+                        vertical = chargeVerticalPadDp
+                    )
+                    else -> Modifier
+                        .windowInsetsPadding(WindowInsets(top = topStatusBarClearanceDp))
+                        .padding(
+                            start = 16.dp,
+                            end = 16.dp,
+                            bottom = 14.dp
+                        )
+                }
             )
     ) {
         when (payload) {
             is IslandPayload.Media -> ExpandedMediaCard(
-                media = payload
+                media = payload,
+                sharedOverlayActiveState = sharedOverlayActiveState,
+                sharedAnchors = sharedAnchors
             )
 
             is IslandPayload.Navigation -> ExpandedNavigationCard(
                 navigation = payload,
-                orchestrator = orchestrator
+                orchestrator = orchestrator,
+                sharedOverlayActiveState = sharedOverlayActiveState,
+                sharedAnchors = sharedAnchors
             )
 
             is IslandPayload.IncomingCall -> ExpandedIncomingCallCard(
                 call = payload,
-                orchestrator = orchestrator
+                sharedOverlayActiveState = sharedOverlayActiveState,
+                sharedAnchors = sharedAnchors
             )
 
             is IslandPayload.Delivery -> ExpandedDeliveryCard(
                 delivery = payload,
-                orchestrator = orchestrator
+                orchestrator = orchestrator,
+                sharedOverlayActiveState = sharedOverlayActiveState,
+                sharedAnchors = sharedAnchors
             )
 
             is IslandPayload.Timer -> ExpandedTimerCard(
                 timer = payload,
-                orchestrator = orchestrator
+                orchestrator = orchestrator,
+                sharedOverlayActiveState = sharedOverlayActiveState,
+                sharedAnchors = sharedAnchors
             )
 
             is IslandPayload.TransientSystemAlert -> ExpandedTransientAlertCard(
                 alert = payload,
-                orchestrator = orchestrator
+                orchestrator = orchestrator,
+                sharedOverlayActiveState = sharedOverlayActiveState,
+                sharedAnchors = sharedAnchors
             )
 
             is IslandPayload.NotchShelf -> ExpandedNotchShelfCard(
@@ -185,8 +255,15 @@ fun IslandExpandedContent(
 // =============================================================================
 @Composable
 internal fun ExpandedMediaCard(
-    media: IslandPayload.Media
+    media: IslandPayload.Media,
+    sharedOverlayActiveState: State<Boolean>? = null,
+    sharedAnchors: SharedSlotAnchors? = null
 ) {
+    SideEffect {
+        if (IslandDiagnostics.isEnabled) {
+            IslandDiagnostics.expandedMediaRecompositions.incrementAndGet()
+        }
+    }
     // Uyarı #2 (Do Not Touch): while(isPlaying) { delay(1000) } döngüsü KULLANILMAZ.
     // Konum hesabı MediaTimelineAnchor.computeCurrentPositionMs() ile doğrudan çizim anında yapılır.
     val timelineAnchor = remember(
@@ -219,15 +296,9 @@ internal fun ExpandedMediaCard(
 
     val totalSec = (timelineAnchor.durationMs / 1000L).toInt().coerceAtLeast(1)
 
-    // Draw fazını tetikleyen primitive float state (Scrubber çubuğu için 0 Recomposition)
+    // Draw fazını tetikleyen primitive float state (Scrubber + sayaçlar için 0 Recomposition)
     val drawTickState = remember(timelineAnchor) {
         mutableFloatStateOf(timelineAnchor.computeProgressFraction())
-    }
-    // Saniye sayaçlarını (01:24 / -02:35) şarkı çalarken canlı ilerleten primitive int state (yalnızca saniyede 1 kez güncellenir)
-    val currentSecState = remember(timelineAnchor) {
-        mutableIntStateOf(
-            (timelineAnchor.computeCurrentPositionMs() / 1000L).toInt().coerceIn(0, totalSec)
-        )
     }
 
     // Kullanıcı parmağıyla çubuğu kaydırırken (scrubbing) anlık kesir ve durumu tutar
@@ -237,34 +308,13 @@ internal fun ExpandedMediaCard(
     LaunchedEffect(timelineAnchor, isScrubbing) {
         if (isScrubbing) return@LaunchedEffect
         drawTickState.floatValue = timelineAnchor.computeProgressFraction()
-        currentSecState.intValue = (timelineAnchor.computeCurrentPositionMs() / 1000L)
-            .toInt()
-            .coerceIn(0, totalSec)
 
         if (!timelineAnchor.isPlaying) return@LaunchedEffect
-        var lastTickMs = 0L
         while (isActive) {
-            withFrameMillis { frameMs ->
-                if (frameMs - lastTickMs >= 250L) {
-                    lastTickMs = frameMs
-                    drawTickState.floatValue = timelineAnchor.computeProgressFraction()
-                    val liveSec = (timelineAnchor.computeCurrentPositionMs() / 1000L)
-                        .toInt()
-                        .coerceIn(0, totalSec)
-                    if (currentSecState.intValue != liveSec) {
-                        currentSecState.intValue = liveSec
-                    }
-                }
-            }
+            delay(250L) // 4 Hz draw-phase-only tick (0 recompositions, no 120Hz wakeup loop)
+            drawTickState.floatValue = timelineAnchor.computeProgressFraction()
         }
     }
-
-    val currentSec = if (isScrubbing) {
-        (totalSec * scrubFractionState.floatValue).roundToInt().coerceIn(0, totalSec)
-    } else {
-        currentSecState.intValue
-    }
-    val remainingSec = (totalSec - currentSec).coerceAtLeast(0)
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -291,7 +341,16 @@ internal fun ExpandedMediaCard(
             ) {
                 IslandPayloadBadgeIcon(
                     payload = media,
-                    size = 48.dp
+                    size = 48.dp,
+                    modifier = if (sharedOverlayActiveState != null) {
+                        Modifier
+                            .onPlaced { coords -> sharedAnchors?.recordExpandedLeading(coords) }
+                            .drawWithContent {
+                                if (!sharedOverlayActiveState.value) drawContent()
+                            }
+                    } else {
+                        Modifier
+                    }
                 )
 
                 Column(
@@ -390,7 +449,6 @@ internal fun ExpandedMediaCard(
                             val widthPx = size.width.toFloat().coerceAtLeast(1f)
                             val targetFraction = (offset.x / widthPx).coerceIn(0f, 1f)
                             drawTickState.floatValue = targetFraction
-                            currentSecState.intValue = (totalSec * targetFraction).roundToInt().coerceIn(0, totalSec)
                             IslandServiceBridge.dispatchMediaSeekToFraction(targetFraction)
                         }
                     }
@@ -414,7 +472,6 @@ internal fun ExpandedMediaCard(
                                 val finalFrac = scrubFractionState.floatValue.coerceIn(0f, 1f)
                                 isScrubbing = false
                                 drawTickState.floatValue = finalFrac
-                                currentSecState.intValue = (totalSec * finalFrac).roundToInt().coerceIn(0, totalSec)
                                 IslandServiceBridge.dispatchMediaSeekToFraction(finalFrac)
                             },
                             onDragCancel = {
@@ -469,15 +526,43 @@ internal fun ExpandedMediaCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "%02d:%02d".format(currentSec / 60, currentSec % 60),
+                TabularDigitsCanvas(
+                    style = ObsidianTypography.LabelSmTabular,
                     color = ObsidianColors.OnSurfaceVariant,
-                    style = ObsidianTypography.LabelSmTabular
+                    maxCharCount = 5,
+                    formatChars = { buf ->
+                        val sec = if (isScrubbing) {
+                            (totalSec * scrubFractionState.floatValue).roundToInt().coerceIn(0, totalSec)
+                        } else {
+                            val tick = drawTickState.floatValue
+                            if (tick >= 0f) {
+                                (timelineAnchor.computeCurrentPositionMs() / 1000L).toInt().coerceIn(0, totalSec)
+                            } else {
+                                0
+                            }
+                        }
+                        formatMmSsInto(totalSeconds = sec, negative = false, out = buf)
+                    }
                 )
-                Text(
-                    text = "-%02d:%02d".format(remainingSec / 60, remainingSec % 60),
+                TabularDigitsCanvas(
+                    style = ObsidianTypography.LabelSmTabular,
                     color = ObsidianColors.OnSurfaceVariant,
-                    style = ObsidianTypography.LabelSmTabular
+                    maxCharCount = 6,
+                    alignEnd = true,
+                    formatChars = { buf ->
+                        val sec = if (isScrubbing) {
+                            (totalSec * scrubFractionState.floatValue).roundToInt().coerceIn(0, totalSec)
+                        } else {
+                            val tick = drawTickState.floatValue
+                            if (tick >= 0f) {
+                                (timelineAnchor.computeCurrentPositionMs() / 1000L).toInt().coerceIn(0, totalSec)
+                            } else {
+                                0
+                            }
+                        }
+                        val rem = (totalSec - sec).coerceAtLeast(0)
+                        formatMmSsInto(totalSeconds = rem, negative = true, out = buf)
+                    }
                 )
             }
         }
@@ -590,7 +675,9 @@ private fun MediaTransportIconButton(
 @Composable
 internal fun ExpandedNavigationCard(
     navigation: IslandPayload.Navigation,
-    orchestrator: IslandEventOrchestrator
+    orchestrator: IslandEventOrchestrator,
+    sharedOverlayActiveState: State<Boolean>? = null,
+    sharedAnchors: SharedSlotAnchors? = null
 ) {
     val context = LocalContext.current
     Column(
@@ -630,14 +717,25 @@ internal fun ExpandedNavigationCard(
                         ),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (navigation.turnIcon != null) {
-                        IslandPayloadBadgeIcon(payload = navigation, size = 28.dp)
+                    val navSlotMod = if (sharedOverlayActiveState != null) {
+                        Modifier
+                            .onPlaced { coords -> sharedAnchors?.recordExpandedLeading(coords) }
+                            .drawWithContent {
+                                if (!sharedOverlayActiveState.value) drawContent()
+                            }
                     } else {
-                        ObsidianSymbolGlyph(
-                            symbol = ObsidianSymbol.TURN_RIGHT,
-                            tint = ObsidianColors.PrimaryContainer,
-                            size = 24.dp
-                        )
+                        Modifier
+                    }
+                    if (navigation.turnIcon != null) {
+                        IslandPayloadBadgeIcon(payload = navigation, size = 28.dp, modifier = navSlotMod)
+                    } else {
+                        Box(modifier = Modifier.size(28.dp).then(navSlotMod), contentAlignment = Alignment.Center) {
+                            ObsidianSymbolGlyph(
+                                symbol = ObsidianSymbol.TURN_RIGHT,
+                                tint = ObsidianColors.PrimaryContainer,
+                                size = 24.dp
+                            )
+                        }
                     }
                 }
 
@@ -781,199 +879,283 @@ internal fun TelemetryChipPill(
 }
 
 // =============================================================================
-// 3. INCOMING CALL & ACTIVE VOIP CARD (Stitch Section B.4)
+// 3. CALL & INCOMING CALL CAPSULES (Stitch iOS Dynamic Island States 01 & 07)
 // =============================================================================
+internal object CallAnswerTransitionKinematics {
+    fun endButtonTranslationX(progress: Float, slideDistancePx: Float): Float =
+        progress * slideDistancePx
+
+    fun speakerScale(progress: Float): Float =
+        (0.45f + 0.55f * progress).coerceIn(0.40f, 1.08f)
+
+    fun speakerAlpha(progress: Float): Float =
+        ((progress.coerceIn(0f, 1f) - 0.12f) / 0.88f).coerceIn(0f, 1f)
+
+    fun acceptScale(progress: Float): Float =
+        (1f - 0.55f * progress.coerceIn(0f, 1f)).coerceIn(0.40f, 1f)
+
+    fun acceptAlpha(progress: Float): Float =
+        (1f - (progress.coerceIn(0f, 1f) / 0.62f)).coerceIn(0f, 1f)
+
+    fun callerNameTranslationY(progress: Float, shiftDownPx: Float): Float =
+        progress * shiftDownPx
+
+    fun durationTranslationY(progress: Float, slideInPx: Float): Float =
+        (1f - progress.coerceIn(0f, 1f)) * slideInPx
+
+    fun durationAlpha(progress: Float): Float =
+        ((progress.coerceIn(0f, 1f) - 0.15f) / 0.85f).coerceIn(0f, 1f)
+}
+
 @Composable
 internal fun ExpandedIncomingCallCard(
     call: IslandPayload.IncomingCall,
-    orchestrator: IslandEventOrchestrator
+    sharedOverlayActiveState: State<Boolean>? = null,
+    sharedAnchors: SharedSlotAnchors? = null
 ) {
     val context = LocalContext.current
+    val initials = remember(call.callerName) {
+        extractCallerInitials(call.callerName)
+    }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        // Üst Satır: Uygulama Başlığı / Çağrı Durumu ve Canlı Ses Dalgası
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = when {
-                    call.isOngoing && call.isSpeakerphoneOn -> "${call.appName} • Hoparlör Açık"
-                    call.isOngoing && call.isOutgoing && call.callStartEpochMillis <= 0L ->
-                        "${call.appName} • Giden Arama"
-                    call.isOngoing -> "${call.appName} • Aktif Görüşme"
-                    else -> "${call.appName} • Gelen Arama"
-                },
-                color = ObsidianColors.OnSurfaceVariant,
-                style = ObsidianTypography.LabelMd
-            )
-            DynamicColorAudioWaveform(
-                accentColor = ObsidianColors.PrimaryContainer,
-                isPlaying = true,
-                modifier = Modifier.size(width = 22.dp, height = 14.dp)
-            )
+    var trackedCallId by remember { mutableStateOf(call.id) }
+    var lastIsOngoing by remember { mutableStateOf(call.isOngoing) }
+    val ongoingProgress = remember { Animatable(if (call.isOngoing) 1f else 0f) }
+
+    LaunchedEffect(call.id, call.isOngoing) {
+        val idChanged = call.id != trackedCallId
+        val wasOngoing = lastIsOngoing
+        trackedCallId = call.id
+        lastIsOngoing = call.isOngoing
+
+        if (idChanged || (wasOngoing && !call.isOngoing)) {
+            ongoingProgress.snapTo(if (call.isOngoing) 1f else 0f)
+        } else {
+            val target = if (call.isOngoing) 1f else 0f
+            if (ongoingProgress.targetValue != target) {
+                ongoingProgress.animateTo(
+                    targetValue = target,
+                    animationSpec = spring(
+                        dampingRatio = 0.78f,
+                        stiffness = 380f
+                    )
+                )
+            }
         }
+    }
 
-        // Ana Satır: Solda #00F5A0 Halka Avatar & Arayan Bilgisi, Sağda Hoparlör / Reddet / Yanıtla
+    Row(
+        modifier = Modifier.fillMaxSize(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        // Sol Küme: 48.dp Pastel Dairesel Avatar + Animasyonlu Süre / Arayan Adı
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .pointerInput(call.id, call.contentIntent) {
+                    detectTapGestures(
+                        onTap = {
+                            IslandServiceBridge.dispatchOpenCallApp(context, call)
+                        }
+                    )
+                },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .pointerInput(call.id, call.contentIntent) {
-                        detectTapGestures(
-                            onTap = {
-                                IslandServiceBridge.dispatchOpenCallApp(context, call)
-                            }
-                        )
-                    },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ExpandedCallAvatar(
+                call = call,
+                initials = initials,
+                size = ObsidianMetrics.ExpandedCallAvatarSize,
+                modifier = if (sharedOverlayActiveState != null) {
+                    Modifier
+                        .onPlaced { coords -> sharedAnchors?.recordExpandedLeading(coords) }
+                        .drawWithContent {
+                            if (!sharedOverlayActiveState.value) drawContent()
+                        }
+                } else {
+                    Modifier
+                }
+            )
+
+            Box(
+                modifier = Modifier.height(ObsidianMetrics.ExpandedCallAvatarSize),
+                contentAlignment = Alignment.CenterStart
             ) {
-                // #00F5A0 Halka Konturlu Avatar
                 Box(
                     modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .border(2.dp, ObsidianColors.PrimaryContainer, CircleShape)
-                        .background(ObsidianColors.SurfaceContainerLow),
-                    contentAlignment = Alignment.Center
+                        .align(Alignment.TopStart)
+                        .padding(top = 7.dp)
+                        .graphicsLayer {
+                            val p = ongoingProgress.value
+                            alpha = CallAnswerTransitionKinematics.durationAlpha(p)
+                            translationY = CallAnswerTransitionKinematics.durationTranslationY(
+                                progress = p,
+                                slideInPx = 6.dp.toPx()
+                            )
+                        }
                 ) {
-                    if (call.avatar != null) {
-                        IslandPayloadBadgeIcon(payload = call, size = 42.dp)
-                    } else {
-                        Text(
-                            text = call.callerName.firstOrNull()?.uppercase() ?: "?",
-                            color = ObsidianColors.PrimaryContainer,
-                            style = ObsidianTypography.HeadlineMd
-                        )
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = call.callerName,
-                        color = ObsidianColors.OnSurface,
-                        style = ObsidianTypography.HeadlineSm,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                     if (call.isOngoing && call.callStartEpochMillis > 0L) {
                         OngoingCallDurationText(call = call)
                     } else {
                         Text(
-                            text = call.statusText.ifBlank {
-                                if (call.isOngoing) "Aranıyor..." else "Gelen Arama • Çalıyor..."
-                            },
-                            color = ObsidianColors.PrimaryContainer,
-                            style = ObsidianTypography.LabelSmTabular,
+                            text = if (call.isOngoing) call.statusText.ifBlank { "Aranıyor..." } else "00:00",
+                            color = ObsidianColors.CallAcceptGreen,
+                            style = ObsidianTypography.CallDurationExpandedTabular,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.width(8.dp))
-
-            // Sağda Hoparlör Açık Yanıtla + Kırmızı Reddet + Yeşil Normal Yanıtla Yuvarlak Aksiyon Butonları
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Hoparlör Açık Yanıtla (Ringing) / Hoparlör Aç-Kapat (Ongoing)
-                CallCircleActionButton(
-                    backgroundColor = if (call.isSpeakerphoneOn) {
-                        ObsidianColors.PrimaryContainer
-                    } else {
-                        ObsidianColors.SurfaceContainerHighest
-                    },
-                    iconTint = if (call.isSpeakerphoneOn) {
-                        ObsidianColors.OnPrimaryContainer
-                    } else {
-                        ObsidianColors.OnSurface
-                    },
-                    symbol = ObsidianSymbol.VOLUME_UP,
-                    size = 40.dp,
-                    onClick = {
-                        if (call.isOngoing) {
-                            IslandServiceBridge.dispatchToggleCallSpeakerphone(context, call)
-                        } else {
-                            IslandServiceBridge.dispatchAnswerCall(
-                                context = context,
-                                call = call,
-                                enableSpeakerphone = true
+                Text(
+                    text = call.callerName,
+                    color = Color.White,
+                    style = ObsidianTypography.CallCallerNameExpanded,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .graphicsLayer {
+                            translationY = CallAnswerTransitionKinematics.callerNameTranslationY(
+                                progress = ongoingProgress.value,
+                                shiftDownPx = 7.5.dp.toPx()
                             )
                         }
-                    }
                 )
-
-                // Kırmızı Reddet / Aramayı Sonlandır (End Call)
-                CallCircleActionButton(
-                    backgroundColor = ObsidianColors.ErrorContainer,
-                    iconTint = ObsidianColors.OnErrorContainer,
-                    symbol = ObsidianSymbol.CALL_END,
-                    size = 40.dp,
-                    onClick = {
-                        IslandServiceBridge.dispatchDeclineOrEndCall(context, call)
-                    }
-                )
-
-                // Yeşil Normal Yanıtla (Yalnızca arama henüz yanıtlanmamışken gösterilir)
-                if (!call.isOngoing) {
-                    CallCircleActionButton(
-                        backgroundColor = ObsidianColors.PrimaryContainer,
-                        iconTint = ObsidianColors.OnPrimaryContainer,
-                        symbol = ObsidianSymbol.CALL,
-                        size = 40.dp,
-                        onClick = {
-                            IslandServiceBridge.dispatchAnswerCall(
-                                context = context,
-                                call = call,
-                                enableSpeakerphone = false
-                            )
-                        }
-                    )
-                }
             }
         }
 
-        // Alt İpucu Satırı
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        Spacer(modifier = Modifier.width(10.dp))
+
+        // Sağ Aksiyon Kümesi: Kalıcı bileşim (Persistent Composition) + 120Hz Phase-Skipping Katmanlar
+        val totalActionsWidth = ObsidianMetrics.ExpandedCallActionSize * 2 +
+            ObsidianMetrics.ExpandedCallActionSpacing
+        Box(
+            modifier = Modifier.size(
+                width = totalActionsWidth,
+                height = ObsidianMetrics.ExpandedCallActionSize
+            )
         ) {
-            Text(
-                text = if (!call.isOngoing) {
-                    "Hoparlörle veya normal yanıtlayın"
+            // Slot 1 (Aktif Görüşmede): Hoparlör Butonu
+            CallCircleActionButton(
+                backgroundColor = if (call.isSpeakerphoneOn) {
+                    Color.White
                 } else {
-                    "Kapsüle küçültmek için dışarı dokunun"
+                    ObsidianColors.CallSpeakerInactiveBg
                 },
-                color = ObsidianColors.Outline,
-                style = ObsidianTypography.LabelSm,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            SmallActionPill(
-                label = if (!call.isOngoing) "Sessize Al" else "Küçült",
-                color = ObsidianColors.SurfaceContainerLow,
-                textColor = ObsidianColors.OnSurfaceVariant,
+                iconTint = if (call.isSpeakerphoneOn) {
+                    ObsidianColors.VoidBase
+                } else {
+                    Color.White
+                },
+                symbol = ObsidianSymbol.VOLUME_UP,
+                size = ObsidianMetrics.ExpandedCallActionSize,
+                enabled = call.isOngoing,
                 onClick = {
-                    if (!call.isOngoing) {
-                        IslandServiceBridge.dispatchSilenceCallRinger(context)
-                    } else {
-                        orchestrator.collapseToCompact()
+                    IslandServiceBridge.dispatchToggleCallSpeakerphone(context, call)
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .graphicsLayer {
+                        val p = ongoingProgress.value
+                        val s = CallAnswerTransitionKinematics.speakerScale(p)
+                        scaleX = s
+                        scaleY = s
+                        alpha = CallAnswerTransitionKinematics.speakerAlpha(p)
                     }
-                }
             )
+
+            // Slot 2 (Gelen Aramada): Yeşil Yanıtla Butonu
+            CallCircleActionButton(
+                backgroundColor = ObsidianColors.CallAcceptGreen,
+                iconTint = Color.White,
+                symbol = ObsidianSymbol.CALL,
+                size = ObsidianMetrics.ExpandedCallActionSize,
+                enabled = !call.isOngoing,
+                onClick = {
+                    IslandServiceBridge.dispatchAnswerCall(
+                        context = context,
+                        call = call,
+                        enableSpeakerphone = false
+                    )
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .graphicsLayer {
+                        val p = ongoingProgress.value
+                        val s = CallAnswerTransitionKinematics.acceptScale(p)
+                        scaleX = s
+                        scaleY = s
+                        alpha = CallAnswerTransitionKinematics.acceptAlpha(p)
+                    }
+            )
+
+            // Slot 1 -> Slot 2 (Yanıtlandığında sağa kayan) Kırmızı Reddet / Sonlandır Butonu
+            CallCircleActionButton(
+                backgroundColor = ObsidianColors.CallDeclineRed,
+                iconTint = Color.White,
+                symbol = ObsidianSymbol.CALL_END,
+                size = ObsidianMetrics.ExpandedCallActionSize,
+                enabled = true,
+                onClick = {
+                    IslandServiceBridge.dispatchDeclineOrEndCall(context, call)
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .graphicsLayer {
+                        val slidePx = (
+                            ObsidianMetrics.ExpandedCallActionSize +
+                                ObsidianMetrics.ExpandedCallActionSpacing
+                            ).toPx()
+                        translationX = CallAnswerTransitionKinematics.endButtonTranslationX(
+                            progress = ongoingProgress.value,
+                            slideDistancePx = slidePx
+                        )
+                    }
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ExpandedCallAvatar(
+    call: IslandPayload.IncomingCall,
+    initials: String?,
+    size: Dp,
+    modifier: Modifier = Modifier
+) {
+    if (call.avatar != null) {
+        Image(
+            bitmap = call.avatar,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+        )
+    } else {
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(ObsidianColors.CallAvatarPastelBlue),
+            contentAlignment = Alignment.Center
+        ) {
+            if (initials != null) {
+                Text(
+                    text = initials,
+                    color = ObsidianColors.VoidBase,
+                    style = ObsidianTypography.CallAvatarInitialsExpanded,
+                    maxLines = 1
+                )
+            } else {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.PERSON,
+                    tint = ObsidianColors.VoidBase,
+                    size = 22.dp
+                )
+            }
         }
     }
 }
@@ -995,15 +1177,15 @@ private fun OngoingCallDurationText(call: IslandPayload.IncomingCall) {
         }
     }
 
-    val totalSeconds = elapsedSecState.longValue
-    val mins = totalSeconds / 60L
-    val secs = totalSeconds % 60L
-    val prefix = call.statusText.ifBlank { "Görüşme Aktif" }
+    val totalSeconds by elapsedSecState
+    val formatted = remember(totalSeconds) {
+        formatCallDurationTabular(totalSeconds)
+    }
 
     Text(
-        text = "%s • %02d:%02d".format(prefix, mins, secs),
-        color = ObsidianColors.PrimaryContainer,
-        style = ObsidianTypography.LabelSmTabular,
+        text = formatted,
+        color = ObsidianColors.CallAcceptGreen,
+        style = ObsidianTypography.CallDurationExpandedTabular,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
@@ -1014,18 +1196,54 @@ private fun CallCircleActionButton(
     backgroundColor: Color,
     iconTint: Color,
     symbol: ObsidianSymbol,
-    size: androidx.compose.ui.unit.Dp,
-    onClick: () -> Unit
+    size: Dp,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val currentOnClick by rememberUpdatedState(onClick)
+    val pressScaleAnim = remember { Animatable(1f) }
+    val tapModifier = if (enabled) {
+        Modifier.pointerInput(symbol) {
+            detectTapGestures(
+                onPress = {
+                    coroutineScope {
+                        val downJob = launch {
+                            pressScaleAnim.animateTo(
+                                targetValue = 0.94f,
+                                animationSpec = spring(stiffness = 800f)
+                            )
+                        }
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            downJob.cancel()
+                            launch {
+                                pressScaleAnim.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f)
+                                )
+                            }
+                        }
+                    }
+                },
+                onTap = { currentOnClick() }
+            )
+        }
+    } else {
+        Modifier
+    }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(size)
+            .graphicsLayer {
+                val s = pressScaleAnim.value
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(backgroundColor)
-            .pointerInput(symbol) {
-                detectTapGestures(onTap = { currentOnClick() })
-            },
+            .then(tapModifier),
         contentAlignment = Alignment.Center
     ) {
         ObsidianSymbolGlyph(
@@ -1042,7 +1260,9 @@ private fun CallCircleActionButton(
 @Composable
 internal fun ExpandedDeliveryCard(
     delivery: IslandPayload.Delivery,
-    orchestrator: IslandEventOrchestrator
+    orchestrator: IslandEventOrchestrator,
+    sharedOverlayActiveState: State<Boolean>? = null,
+    sharedAnchors: SharedSlotAnchors? = null
 ) {
     val clampedProgress = delivery.progressFraction.coerceIn(0f, 1f)
 
@@ -1072,14 +1292,25 @@ internal fun ExpandedDeliveryCard(
                         .background(ObsidianColors.SurfaceContainerLow),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (delivery.trackerIcon != null || delivery.appIcon != null) {
-                        IslandPayloadBadgeIcon(payload = delivery, size = 24.dp)
+                    val delSlotMod = if (sharedOverlayActiveState != null) {
+                        Modifier
+                            .onPlaced { coords -> sharedAnchors?.recordExpandedLeading(coords) }
+                            .drawWithContent {
+                                if (!sharedOverlayActiveState.value) drawContent()
+                            }
                     } else {
-                        ObsidianSymbolGlyph(
-                            symbol = ObsidianSymbol.TWO_WHEELER,
-                            tint = ObsidianColors.PrimaryContainer,
-                            size = 18.dp
-                        )
+                        Modifier
+                    }
+                    if (delivery.trackerIcon != null || delivery.appIcon != null) {
+                        IslandPayloadBadgeIcon(payload = delivery, size = 24.dp, modifier = delSlotMod)
+                    } else {
+                        Box(modifier = Modifier.size(24.dp).then(delSlotMod), contentAlignment = Alignment.Center) {
+                            ObsidianSymbolGlyph(
+                                symbol = ObsidianSymbol.TWO_WHEELER,
+                                tint = ObsidianColors.PrimaryContainer,
+                                size = 18.dp
+                            )
+                        }
                     }
                 }
 
@@ -1194,8 +1425,15 @@ internal fun ExpandedDeliveryCard(
 @Composable
 internal fun ExpandedTimerCard(
     timer: IslandPayload.Timer,
-    orchestrator: IslandEventOrchestrator
+    orchestrator: IslandEventOrchestrator,
+    sharedOverlayActiveState: State<Boolean>? = null,
+    sharedAnchors: SharedSlotAnchors? = null
 ) {
+    SideEffect {
+        if (IslandDiagnostics.isEnabled) {
+            IslandDiagnostics.expandedTimerRecompositions.incrementAndGet()
+        }
+    }
     val decisecondState = remember(timer.targetEpochMillis, timer.isPaused) {
         mutableLongStateOf(computeTimerDeciseconds(timer))
     }
@@ -1208,12 +1446,6 @@ internal fun ExpandedTimerCard(
         }
     }
 
-    val totalDecis = decisecondState.longValue
-    val totalSecs = totalDecis / 10L
-    val decis = totalDecis % 10L
-    val mins = totalSecs / 60L
-    val secs = totalSecs % 60L
-
     Row(
         modifier = Modifier.fillMaxSize(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1224,10 +1456,23 @@ internal fun ExpandedTimerCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "%02d:%02d.%d".format(mins, secs, decis),
+                TabularDigitsCanvas(
+                    style = ObsidianTypography.HeadlineLgTabular,
                     color = ObsidianColors.TertiaryFixedDim,
-                    style = ObsidianTypography.HeadlineLgTabular
+                    maxCharCount = 7,
+                    modifier = if (sharedOverlayActiveState != null) {
+                        Modifier.onPlaced { coords -> sharedAnchors?.recordExpandedTimer(coords) }
+                    } else {
+                        Modifier
+                    },
+                    isVisibleProvider = sharedOverlayActiveState?.let { s -> { !s.value } },
+                    formatChars = { buf ->
+                        // Read ONLY in Draw phase -> 0 recompositions/sec!
+                        formatMmSsDecisInto(
+                            totalDeciseconds = decisecondState.longValue,
+                            out = buf
+                        )
+                    }
                 )
                 Text(
                     text = timer.label.ifBlank { "Pomodoro Odak" },
@@ -1312,7 +1557,7 @@ internal fun ExpandedTimerCard(
     }
 }
 
-private fun computeTimerDeciseconds(timer: IslandPayload.Timer): Long {
+internal fun computeTimerDeciseconds(timer: IslandPayload.Timer): Long {
     val now = System.currentTimeMillis()
     val diffMs = if (timer.isCountDown) {
         (timer.targetEpochMillis - now).coerceAtLeast(0L)
@@ -1328,7 +1573,9 @@ private fun computeTimerDeciseconds(timer: IslandPayload.Timer): Long {
 @Composable
 internal fun ExpandedTransientAlertCard(
     alert: IslandPayload.TransientSystemAlert,
-    orchestrator: IslandEventOrchestrator
+    orchestrator: IslandEventOrchestrator,
+    sharedOverlayActiveState: State<Boolean>? = null,
+    sharedAnchors: SharedSlotAnchors? = null
 ) {
     val isTorchCard = alert.id == TorchStrengthController.TORCH_ALERT_ID
 
@@ -1479,7 +1726,15 @@ internal fun ExpandedTransientAlertCard(
         return
     }
 
-    // Diğer Transient Sistem Uyarıları (OTP, Turbo Şarj, Buds Pro, Sessiz Mod, NFC)
+    if (isChargingTransientAlert(alert)) {
+        ExpandedChargingCard(
+            alert = alert,
+            orchestrator = orchestrator
+        )
+        return
+    }
+
+    // Diğer Transient Sistem Uyarıları (OTP, Buds Pro, Sessiz Mod, NFC)
     val context = LocalContext.current
     val isCopyableOtp = !alert.copyableText.isNullOrBlank()
     Row(
@@ -1504,7 +1759,19 @@ internal fun ExpandedTransientAlertCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.weight(1f)
         ) {
-            IslandPayloadBadgeIcon(payload = alert, size = 46.dp)
+            IslandPayloadBadgeIcon(
+                payload = alert,
+                size = 46.dp,
+                modifier = if (sharedOverlayActiveState != null) {
+                    Modifier
+                        .onPlaced { coords -> sharedAnchors?.recordExpandedLeading(coords) }
+                        .drawWithContent {
+                            if (!sharedOverlayActiveState.value) drawContent()
+                        }
+                } else {
+                    Modifier
+                }
+            )
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     text = alert.title,
@@ -1558,6 +1825,74 @@ internal fun ExpandedTransientAlertCard(
                 )
             }
         }
+    }
+}
+
+/**
+ * Stitch "iOS Dynamic Island States" (04. Charge) ile birebir uyumlu Expanded Şarj Kartı.
+ */
+@Composable
+internal fun ExpandedChargingCard(
+    alert: IslandPayload.TransientSystemAlert,
+    orchestrator: IslandEventOrchestrator
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(alert.id) {
+                detectTapGestures(onTap = { orchestrator.collapseToCompact() })
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(ObsidianMetrics.ExpandedChargeIconTileSize)
+                    .clip(ObsidianRadius.ShapeDefault)
+                    .background(ObsidianColors.ChargingTileBg),
+                contentAlignment = Alignment.Center
+            ) {
+                ObsidianSymbolGlyph(
+                    symbol = ObsidianSymbol.BOLT,
+                    tint = ObsidianColors.ChargingGreen,
+                    size = ObsidianMetrics.ExpandedChargeBoltSize
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = alert.title,
+                    color = Color.White,
+                    style = ObsidianTypography.ChargingExpandedTitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = alert.subtitle,
+                    color = ObsidianColors.OnSurfaceVariant,
+                    style = ObsidianTypography.ChargingExpandedSubtitleTabular,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Text(
+            text = formatChargingPercentBadge(alert),
+            color = ObsidianColors.ChargingGreen,
+            style = ObsidianTypography.ChargingExpandedPercentTabular,
+            maxLines = 1
+        )
     }
 }
 

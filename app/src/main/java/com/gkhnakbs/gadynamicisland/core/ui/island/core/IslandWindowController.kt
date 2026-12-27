@@ -13,6 +13,7 @@ import android.view.WindowManager
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.Lifecycle
 import com.gkhnakbs.gadynamicisland.core.ui.island.orchestrator.WindowBoundsProfile
+import com.gkhnakbs.gadynamicisland.ui.theme.ObsidianMetrics
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,11 +26,13 @@ data class CutoutGeometry(
     val widthPx: Int = 96,
     val heightPx: Int = 96,
     val widthDp: Float = 32f,             // Kamera deliği genişliği (dp)
-    val compactHeightDp: Float = 38f,     // Cihazın statusBar ve kamera deliğine göre dinamik Compact yüksekliği (dp)
-    val compactWidthDp: Float = 172f,     // Cihaz ekran genişliğine göre dar Compact genişliği (dp)
-    val wideCompactWidthDp: Float = 248f, // Aktif görüşme ve OTP kodları için geniş Compact genişliği (dp)
-    val splitWidthDp: Float = 220f,       // Cihaz ekran genişliğine göre dinamik Split genişliği (dp)
-    val expandedWidthDp: Float = 364f,    // Tam ekran genişliği - yatay padding (fillMaxWidth + padding) (dp)
+    val idleWidthDp: Float = 126f,        // Cihazın kamera deliği ve ekran genişliğine göre Idle hap genişliği (dp)
+    val compactHeightDp: Float = 37f,     // Cihazın statusBar ve kamera deliğine göre dinamik Compact/Idle yüksekliği (dp)
+    val compactWidthDp: Float = 228f,     // Cihaz ekran genişliğine göre dar Compact genişliği (dp)
+    val wideCompactWidthDp: Float = 268f, // Aktif görüşme ve OTP kodları için geniş Compact genişliği (dp)
+    val splitWidthDp: Float = 273f,       // Cihaz ekran genişliğine göre dinamik Split genişliği (dp)
+    val expandedWidthDp: Float = 368f,    // Tam ekran genişliği - 22dp (screenWidth - 11dp * 2) (dp)
+    val expandedCallWidthDp: Float = 372f,// Genişletilmiş arama kapsülü genişliği (10.dp kenar boşluğu) (dp)
     val statusBarClearanceDp: Float = 42f // Genişletilmiş kart içi üst kamera/statusBar boşluğu (dp)
 )
 
@@ -91,8 +94,30 @@ class IslandWindowController(
 
     companion object {
         private const val PRIVATE_FLAG_NO_MOVE_ANIMATION = 0x00000040
-        private const val EXPANDED_HORIZONTAL_MARGIN_DP = 14f
-        private const val EXPANDED_BASE_WINDOW_HEIGHT_DP = 192
+        private const val EXPANDED_HORIZONTAL_MARGIN_DP = 11f
+        private const val EXPANDED_CALL_HORIZONTAL_MARGIN_DP = 10f
+        private const val EXPANDED_CALL_WINDOW_WIDTH_BUFFER_DP = 20f
+        private const val EXPANDED_BASE_WINDOW_HEIGHT_DP = 176
+        private const val EXPANDED_CALL_WINDOW_BUFFER_DP = 14f
+        private const val EXPANDED_CHARGE_WINDOW_BUFFER_DP = 14f
+
+        /**
+         * Zero-jump windowing: keeps WindowManager layoutParams.x fixed at center (0 + userOffset)
+         * so off-center cutouts never jump horizontally at WM transition boundaries.
+         * When cutoutCenterX == 0 (centered lens), zero extra window width is added.
+         */
+        internal fun resolveZeroJumpWindowWidthPx(
+            contentWidthPx: Int,
+            cutoutCenterX: Int,
+            screenWidthPx: Int
+        ): Int {
+            val extra = kotlin.math.abs(cutoutCenterX) * 2
+            val maxW = if (screenWidthPx > 0) screenWidthPx else (contentWidthPx + extra)
+            return (contentWidthPx + extra).coerceIn(
+                contentWidthPx.coerceAtLeast(0),
+                maxW.coerceAtLeast(contentWidthPx.coerceAtLeast(0))
+            )
+        }
 
         private const val BASE_COMPACT_FLAGS =
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -198,6 +223,9 @@ class IslandWindowController(
             // Genişletilmiş görünüm: fillMaxWidth + yatay padding (ekranın sol ve sağından 14.dp boşluk)
             val expandedWidthDp = (screenWidthDp - (EXPANDED_HORIZONTAL_MARGIN_DP * 2f))
                 .coerceAtLeast(280f)
+            // Genişletilmiş arama kapsülü: ekran kenarlarına 10.dp mesafeye kadar uzanarak status bar'ı örter
+            val expandedCallWidthDp = (screenWidthDp - (EXPANDED_CALL_HORIZONTAL_MARGIN_DP * 2f))
+                .coerceAtLeast(296f)
 
             val primaryWidth = cutoutRight - cutoutLeft
             if (hasCutoutRect && primaryWidth > 0 && cutoutBottom > cutoutTop && screenWidthPx > 0) {
@@ -329,10 +357,20 @@ class IslandWindowController(
                 }
 
                 val compactHeightDp = (compactHeightPx / safeDensity).coerceIn(28f, 54f)
+                val idleWidthDp = maxOf(
+                    ObsidianMetrics.IdleBaseWidth.value,
+                    cutoutWidthDp + 32f
+                ).coerceIn(
+                    ObsidianMetrics.IdleMinWidth.value,
+                    minOf(ObsidianMetrics.IdleMaxWidth.value, screenWidthDp * 0.34f)
+                )
                 val compactWidthDp = maxOf(
-                    screenWidthDp * 0.42f,
-                    cutoutWidthDp + compactHeightDp * 2.0f + 36f
-                ).coerceIn(160f, 196f)
+                    screenWidthDp * 0.54f,
+                    cutoutWidthDp + compactHeightDp * 2.0f + 48f
+                ).coerceIn(
+                    ObsidianMetrics.CompactMinWidth.value,
+                    minOf(ObsidianMetrics.CompactMaxWidth.value, (screenWidthDp - 144f).coerceAtLeast(ObsidianMetrics.CompactMinWidth.value))
+                )
 
                 val maxHorizontalShift =
                     ((screenWidthPx - dpPx(compactWidthDp)) / 2 - dpPx(12f)).coerceAtLeast(0)
@@ -341,9 +379,9 @@ class IslandWindowController(
                     kotlin.math.abs(rawOffsetFromCenter) <= dpPx(4f) -> 0
                     else -> rawOffsetFromCenter.coerceIn(-maxHorizontalShift, maxHorizontalShift)
                 }
-                val wideCompactWidthDp = (compactWidthDp + 68f)
-                    .coerceIn(244f, (expandedWidthDp - 24f).coerceAtLeast(244f))
-                val splitWidthDp = compactWidthDp + 10f + compactHeightDp
+                val wideCompactWidthDp = maxOf(compactWidthDp + 36f, 268f)
+                    .coerceIn(264f, (expandedWidthDp - 20f).coerceAtLeast(264f))
+                val splitWidthDp = compactWidthDp + ObsidianMetrics.SplitGap.value + compactHeightDp
                 val clearanceFromTopDp = (statusBarBottomPx - topY) / safeDensity
                 val statusBarClearanceDp =
                     (maxOf(compactHeightDp, clearanceFromTopDp) + 6f).coerceAtLeast(34f)
@@ -354,28 +392,33 @@ class IslandWindowController(
                     widthPx = holeWidthPx,
                     heightPx = compactHeightPx,
                     widthDp = cutoutWidthDp,
+                    idleWidthDp = idleWidthDp,
                     compactHeightDp = compactHeightDp,
                     compactWidthDp = compactWidthDp,
                     wideCompactWidthDp = wideCompactWidthDp,
                     splitWidthDp = splitWidthDp,
                     expandedWidthDp = expandedWidthDp,
+                    expandedCallWidthDp = expandedCallWidthDp,
                     statusBarClearanceDp = statusBarClearanceDp
                 )
             } else {
                 val centerY = statusBarInsetPx * 0.5f
                 val minTopGapPx = dpPx(2.5f).coerceAtLeast(6)
                 val maxHalf = (centerY - minTopGapPx).coerceAtLeast(dpPx(14f).toFloat())
-                val resolvedHalfPx = dpPx(18f).toFloat()
+                val resolvedHalfPx = dpPx(18.5f).toFloat()
                     .coerceAtMost(maxHalf)
                     .roundToInt()
                     .coerceIn(dpPx(14f), dpPx(24f))
                 val compactHeightPx = resolvedHalfPx * 2
                 val topY = (centerY - resolvedHalfPx).roundToInt().coerceAtLeast(minTopGapPx)
                 val compactHeightDp = (compactHeightPx / safeDensity).coerceIn(28f, 48f)
-                val compactWidthDp = (screenWidthDp * 0.42f).coerceIn(160f, 192f)
-                val wideCompactWidthDp = (compactWidthDp + 68f)
-                    .coerceIn(244f, (expandedWidthDp - 24f).coerceAtLeast(244f))
-                val splitWidthDp = compactWidthDp + 10f + compactHeightDp
+                val idleWidthDp = ObsidianMetrics.IdleBaseWidth.value
+                    .coerceIn(ObsidianMetrics.IdleMinWidth.value, minOf(ObsidianMetrics.IdleMaxWidth.value, screenWidthDp * 0.34f))
+                val compactWidthDp = (screenWidthDp * 0.54f)
+                    .coerceIn(ObsidianMetrics.CompactMinWidth.value, ObsidianMetrics.CompactMaxWidth.value)
+                val wideCompactWidthDp = maxOf(compactWidthDp + 36f, 268f)
+                    .coerceIn(264f, (expandedWidthDp - 20f).coerceAtLeast(264f))
+                val splitWidthDp = compactWidthDp + ObsidianMetrics.SplitGap.value + compactHeightDp
                 val clearanceFromTopDp = (statusBarInsetPx - topY) / safeDensity
                 return CutoutGeometry(
                     centerX = 0,
@@ -383,11 +426,13 @@ class IslandWindowController(
                     widthPx = dpPx(32f),
                     heightPx = compactHeightPx,
                     widthDp = 32f,
+                    idleWidthDp = idleWidthDp,
                     compactHeightDp = compactHeightDp,
                     compactWidthDp = compactWidthDp,
                     wideCompactWidthDp = wideCompactWidthDp,
                     splitWidthDp = splitWidthDp,
                     expandedWidthDp = expandedWidthDp,
+                    expandedCallWidthDp = expandedCallWidthDp,
                     statusBarClearanceDp = (maxOf(compactHeightDp, clearanceFromTopDp) + 6f).coerceAtLeast(34f)
                 )
             }
@@ -482,6 +527,17 @@ class IslandWindowController(
         val activeProfile = currentProfile
         if (geometryChanged && isViewAttached && rootView != null && activeProfile != null && activeProfile != WindowBoundsProfile.ZERO_HIDDEN) {
             when (activeProfile) {
+                WindowBoundsProfile.IDLE_PILL -> {
+                    updateDimensionsAndFlags(
+                        composeView = rootView,
+                        widthPx = (newGeometry.idleWidthDp * density).roundToInt(),
+                        heightPx = newGeometry.heightPx,
+                        watchOutsideTouch = false,
+                        focusable = false,
+                        untouchable = currentUntouchable,
+                        centerOnScreen = false
+                    )
+                }
                 WindowBoundsProfile.COMPACT_PILL -> {
                     updateDimensionsAndFlags(
                         composeView = rootView,
@@ -513,6 +569,36 @@ class IslandWindowController(
                         focusable = false,
                         untouchable = currentUntouchable,
                         centerOnScreen = false
+                    )
+                }
+                WindowBoundsProfile.EXPANDED_CALL_PILL -> {
+                    val callExpandedWidthPx = ((newGeometry.expandedCallWidthDp +
+                        EXPANDED_CALL_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt()
+                    val callExpandedHeightPx = ((ObsidianMetrics.computeExpandedCallTotalHeightDp(
+                        newGeometry.compactHeightDp
+                    ) + EXPANDED_CALL_WINDOW_BUFFER_DP) * density).roundToInt()
+                    updateDimensionsAndFlags(
+                        composeView = rootView,
+                        widthPx = callExpandedWidthPx,
+                        heightPx = callExpandedHeightPx,
+                        watchOutsideTouch = true,
+                        focusable = currentFocusable,
+                        untouchable = currentUntouchable,
+                        centerOnScreen = true
+                    )
+                }
+                WindowBoundsProfile.EXPANDED_CHARGE_CARD -> {
+                    val chargeExpandedHeightPx = ((ObsidianMetrics.computeExpandedChargeTotalHeightDp(
+                        newGeometry.compactHeightDp
+                    ) + EXPANDED_CHARGE_WINDOW_BUFFER_DP) * density).roundToInt()
+                    updateDimensionsAndFlags(
+                        composeView = rootView,
+                        widthPx = (newGeometry.expandedWidthDp * density).roundToInt(),
+                        heightPx = chargeExpandedHeightPx,
+                        watchOutsideTouch = true,
+                        focusable = currentFocusable,
+                        untouchable = currentUntouchable,
+                        centerOnScreen = true
                     )
                 }
                 WindowBoundsProfile.EXPANDED_CARD -> {
@@ -571,7 +657,11 @@ class IslandWindowController(
         isUntouchable: Boolean = false
     ) {
         if (!isViewAttached) return
-        val effectiveFocusable = profile == WindowBoundsProfile.EXPANDED_CARD && requiresKeyboardFocus
+        val effectiveFocusable = (
+            profile == WindowBoundsProfile.EXPANDED_CARD ||
+                profile == WindowBoundsProfile.EXPANDED_CALL_PILL ||
+                profile == WindowBoundsProfile.EXPANDED_CHARGE_CARD
+            ) && requiresKeyboardFocus
         val effectiveUntouchable = profile == WindowBoundsProfile.ZERO_HIDDEN || isUntouchable
         if (isWarmupPassActive) {
             if (profile == WindowBoundsProfile.ZERO_HIDDEN) {
@@ -602,6 +692,21 @@ class IslandWindowController(
                 layoutParams.height = 0
                 layoutParams.flags = BASE_COMPACT_FLAGS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 windowManager.updateViewLayout(composeView, layoutParams)
+            }
+
+            WindowBoundsProfile.IDLE_PILL -> {
+                composeView.visibility = View.VISIBLE
+                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
+                val geom = cutoutGeometry
+                updateDimensionsAndFlags(
+                    composeView = composeView,
+                    widthPx = (geom.idleWidthDp * density).roundToInt(),
+                    heightPx = geom.heightPx,
+                    watchOutsideTouch = false,
+                    focusable = false,
+                    untouchable = effectiveUntouchable,
+                    centerOnScreen = false
+                )
             }
 
             WindowBoundsProfile.COMPACT_PILL -> {
@@ -649,6 +754,44 @@ class IslandWindowController(
                 )
             }
 
+            WindowBoundsProfile.EXPANDED_CALL_PILL -> {
+                composeView.visibility = View.VISIBLE
+                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
+                val geom = cutoutGeometry
+                val callExpandedWidthPx = ((geom.expandedCallWidthDp +
+                    EXPANDED_CALL_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt()
+                val callExpandedHeightPx = ((ObsidianMetrics.computeExpandedCallTotalHeightDp(
+                    geom.compactHeightDp
+                ) + EXPANDED_CALL_WINDOW_BUFFER_DP) * density).roundToInt()
+                updateDimensionsAndFlags(
+                    composeView = composeView,
+                    widthPx = callExpandedWidthPx,
+                    heightPx = callExpandedHeightPx,
+                    watchOutsideTouch = true,
+                    focusable = effectiveFocusable,
+                    untouchable = effectiveUntouchable,
+                    centerOnScreen = true
+                )
+            }
+
+            WindowBoundsProfile.EXPANDED_CHARGE_CARD -> {
+                composeView.visibility = View.VISIBLE
+                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
+                val geom = cutoutGeometry
+                val chargeExpandedHeightPx = ((ObsidianMetrics.computeExpandedChargeTotalHeightDp(
+                    geom.compactHeightDp
+                ) + EXPANDED_CHARGE_WINDOW_BUFFER_DP) * density).roundToInt()
+                updateDimensionsAndFlags(
+                    composeView = composeView,
+                    widthPx = (geom.expandedWidthDp * density).roundToInt(),
+                    heightPx = chargeExpandedHeightPx,
+                    watchOutsideTouch = true,
+                    focusable = effectiveFocusable,
+                    untouchable = effectiveUntouchable,
+                    centerOnScreen = true
+                )
+            }
+
             WindowBoundsProfile.EXPANDED_CARD -> {
                 composeView.visibility = View.VISIBLE
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
@@ -673,7 +816,11 @@ class IslandWindowController(
      */
     fun setTemporaryFocusPulse(composeView: View, enableFocus: Boolean) {
         if (!isViewAttached) return
-        val baseFlags = if (currentProfile == WindowBoundsProfile.EXPANDED_CARD) {
+        val baseFlags = if (
+            currentProfile == WindowBoundsProfile.EXPANDED_CARD ||
+            currentProfile == WindowBoundsProfile.EXPANDED_CALL_PILL ||
+            currentProfile == WindowBoundsProfile.EXPANDED_CHARGE_CARD
+        ) {
             BASE_EXPANDED_FLAGS
         } else {
             BASE_COMPACT_FLAGS
@@ -699,13 +846,20 @@ class IslandWindowController(
         untouchable: Boolean = false,
         centerOnScreen: Boolean = false
     ) {
-        layoutParams.width = widthPx
-        layoutParams.height = heightPx
-        layoutParams.x = if (centerOnScreen) {
-            userOffsetXInPx
+        val screenWidthPx = context.resources.displayMetrics.widthPixels
+        layoutParams.width = if (centerOnScreen) {
+            widthPx
         } else {
-            cutoutGeometry.centerX + userOffsetXInPx
+            resolveZeroJumpWindowWidthPx(
+                contentWidthPx = widthPx,
+                cutoutCenterX = cutoutGeometry.centerX,
+                screenWidthPx = screenWidthPx
+            )
         }
+        layoutParams.height = heightPx
+        // Zero-jump windowing: layoutParams.x never jumps between cutoutCenterX and 0;
+        // off-center cutouts animate horizontally inside Compose .layout {} phase.
+        layoutParams.x = userOffsetXInPx
         layoutParams.y = cutoutGeometry.topY + userOffsetYInPx
 
         val baseFlags = if (watchOutsideTouch) BASE_EXPANDED_FLAGS else BASE_COMPACT_FLAGS
