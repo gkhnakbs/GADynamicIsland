@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.view.Choreographer
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
 import com.gkhnakbs.gadynamicisland.core.ui.island.core.IslandPreferences
@@ -49,6 +51,7 @@ object IslandBenchmarkDriver {
     const val SCENARIO_STEADY_MEDIA = "steady_expanded_media"
     const val SCENARIO_STEADY_TIMER = "steady_expanded_timer"
     const val SCENARIO_SPLIT_MERGE_DETACH = "split_merge_detach"
+    const val SCENARIO_GESTURE_TOUCH_DRAG_DISMISS = "gesture_touch_drag_dismiss"
     const val SCENARIO_IDLE = "idle"
     const val SCENARIO_IDLE_PILL = "idle_pill"
 
@@ -106,7 +109,17 @@ object IslandBenchmarkDriver {
                 val timer = createTimerPayload()
 
                 when (scenario) {
-                    SCENARIO_EXPAND_COLLAPSE, SCENARIO_SPLIT_MERGE_DETACH, SCENARIO_INTERRUPT_MID_FLIGHT -> {
+                    SCENARIO_EXPAND_COLLAPSE, SCENARIO_SPLIT_MERGE_DETACH, SCENARIO_INTERRUPT_MID_FLIGHT,
+                    SCENARIO_GESTURE_TOUCH_DRAG_DISMISS -> {
+                        if (scenario == SCENARIO_GESTURE_TOUCH_DRAG_DISMISS) {
+                            IslandPreferences.setLongPressExpandHintShown(appContext, true)
+                            orchestrator.setIdlePillEnabled(true)
+                        }
+                        orchestrator.updateCall(null)
+                        orchestrator.updateNavigation(null)
+                        orchestrator.updateDelivery(null)
+                        orchestrator.updateShelf(null)
+                        orchestrator.updateTimer(null)
                         val currentState = orchestrator.uiState.value
                         val alreadyCompactMedia =
                             currentState is IslandUiState.Compact && currentState.payload.id == media.id
@@ -125,6 +138,11 @@ object IslandBenchmarkDriver {
                     }
 
                     SCENARIO_STEADY_MEDIA -> {
+                        orchestrator.updateCall(null)
+                        orchestrator.updateNavigation(null)
+                        orchestrator.updateDelivery(null)
+                        orchestrator.updateShelf(null)
+                        orchestrator.updateTimer(null)
                         val wasAlreadyExpandedMedia =
                             (orchestrator.uiState.value as? IslandUiState.Expanded)?.payload?.id == media.id
                         if (!wasAlreadyExpandedMedia) {
@@ -140,6 +158,11 @@ object IslandBenchmarkDriver {
                     }
 
                     SCENARIO_STEADY_TIMER -> {
+                        orchestrator.updateCall(null)
+                        orchestrator.updateNavigation(null)
+                        orchestrator.updateDelivery(null)
+                        orchestrator.updateShelf(null)
+                        orchestrator.updateMedia(null)
                         val wasAlreadyExpandedTimer =
                             (orchestrator.uiState.value as? IslandUiState.Expanded)?.payload?.id == timer.id
                         if (!wasAlreadyExpandedTimer) {
@@ -384,6 +407,92 @@ object IslandBenchmarkDriver {
                         }
                     }
 
+                    SCENARIO_GESTURE_TOUCH_DRAG_DISMISS -> {
+                        val media = (orchestrator.uiState.value as? IslandUiState.Compact)?.payload as? IslandPayload.Media
+                            ?: error("Expected Compact Media before gesture_touch_drag_dismiss, got ${orchestrator.uiState.value}")
+                        val density = overlay.resources.displayMetrics.density.coerceAtLeast(1f)
+                        val overlayWidthCompact = overlay.width.coerceAtLeast(1)
+                        val startY = overlay.height.coerceAtLeast(1) * 0.5f
+
+                        suspend fun awaitStep(label: String, block: suspend () -> Unit) {
+                            try {
+                                block()
+                            } catch (t: TimeoutCancellationException) {
+                                error(
+                                    "$label timed out (uiState=${describeUiState(orchestrator.uiState.value)}, " +
+                                        "hostMorphRunning=${IslandDiagnostics.isHostMorphRunning.value}, " +
+                                        "hostSeq=${IslandDiagnostics.hostMorphCompletedSeq.value}, " +
+                                        "overlay=${overlay.width}x${overlay.height}): ${t.message}"
+                                )
+                            }
+                        }
+
+                        // 1) Horizontal drag right on Compact -> dismiss to Idle
+                        val dismissSeq = IslandDiagnostics.hostMorphCompletedSeq.value
+                        dispatchSyntheticDrag(
+                            view = overlay,
+                            startX = overlay.width * 0.5f,
+                            startY = startY,
+                            endX = overlay.width * 0.5f + (76f * density),
+                            endY = startY,
+                            steps = 12
+                        )
+                        awaitStep("step1_dismiss") {
+                            awaitUiState(timeoutMs = 3_000L) { it is IslandUiState.Idle }
+                            awaitHostMorphAfter(dismissSeq, timeoutMs = 4_000L)
+                            awaitOverlayCondition(timeoutMs = 2_000L) {
+                                it.width in 1..(overlayWidthCompact - 20).coerceAtLeast(1)
+                            }
+                        }
+                        awaitFrames(2)
+                        completedTransitions += 1
+
+                        // 2) Horizontal drag left on Idle -> restore Compact Media
+                        val restoreSeq = IslandDiagnostics.hostMorphCompletedSeq.value
+                        val idleStartY = overlay.height.coerceAtLeast(1) * 0.5f
+                        dispatchSyntheticDrag(
+                            view = overlay,
+                            startX = overlay.width * 0.5f,
+                            startY = idleStartY,
+                            endX = overlay.width * 0.5f - (76f * density),
+                            endY = idleStartY,
+                            steps = 12
+                        )
+                        awaitStep("step2_restore") {
+                            awaitUiState(timeoutMs = 3_000L) { it is IslandUiState.Compact && it.payload.id == media.id }
+                            awaitHostMorphAfter(restoreSeq, timeoutMs = 4_000L)
+                        }
+                        awaitFrames(2)
+                        completedTransitions += 1
+
+                        // 3) Expand Media, then swipe UP to collapse
+                        val expandSeq = IslandDiagnostics.hostMorphCompletedSeq.value
+                        orchestrator.expandPayload(media.id)
+                        awaitStep("step3_expand") {
+                            awaitUiState(timeoutMs = 3_000L) { it is IslandUiState.Expanded && it.payload.id == media.id }
+                            awaitHostMorphAfter(expandSeq, timeoutMs = 4_000L)
+                            awaitOverlayCondition(timeoutMs = 2_000L) { it.height > 200 }
+                        }
+                        completedTransitions += 1
+
+                        val collapseSeq = IslandDiagnostics.hostMorphCompletedSeq.value
+                        val expStartY = overlay.height * 0.48f
+                        dispatchSyntheticDrag(
+                            view = overlay,
+                            startX = overlay.width * 0.5f,
+                            startY = expStartY,
+                            endX = overlay.width * 0.5f,
+                            endY = expStartY - (56f * density),
+                            steps = 12
+                        )
+                        awaitStep("step4_swipe_up_collapse") {
+                            awaitUiState(timeoutMs = 3_000L) { it is IslandUiState.Compact && it.payload.id == media.id }
+                            awaitHostMorphAfter(collapseSeq, timeoutMs = 4_000L)
+                        }
+                        awaitFrames(2)
+                        completedTransitions += 1
+                    }
+
                     else -> error("Unsupported RUN scenario: $scenario")
                 }
 
@@ -596,6 +705,44 @@ object IslandBenchmarkDriver {
         repeat(count.coerceAtLeast(1)) {
             awaitNextFrame()
         }
+    }
+
+    private suspend fun dispatchSyntheticDrag(
+        view: View,
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        steps: Int
+    ) {
+        val downTime = SystemClock.uptimeMillis()
+        val downEv = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        view.dispatchTouchEvent(downEv)
+        downEv.recycle()
+
+        var eventTime = downTime
+        for (i in 1..steps) {
+            awaitNextFrame()
+            eventTime = SystemClock.uptimeMillis().coerceAtLeast(eventTime + 1L)
+            val t = i.toFloat() / steps.toFloat()
+            val x = startX + (endX - startX) * t
+            val y = startY + (endY - startY) * t
+            val moveEv = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_MOVE, x, y, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            view.dispatchTouchEvent(moveEv)
+            moveEv.recycle()
+        }
+
+        awaitNextFrame()
+        val upTime = SystemClock.uptimeMillis().coerceAtLeast(eventTime + 1L)
+        val upEv = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, endX, endY, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        view.dispatchTouchEvent(upEv)
+        upEv.recycle()
     }
 
     private suspend fun awaitNextFrame() = suspendCancellableCoroutine<Unit> { cont ->

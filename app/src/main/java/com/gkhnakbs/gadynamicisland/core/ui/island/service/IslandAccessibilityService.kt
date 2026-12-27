@@ -194,8 +194,12 @@ class IslandAccessibilityService : AccessibilityService() {
             },
             onTouchActiveChanged = { isTouching ->
                 orchestrator.onUserTouchInteraction(isTouching = isTouching)
+            },
+            isExpandedProvider = {
+                orchestrator.uiState.value is IslandUiState.Expanded
             }
         ).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             lifecycleOwner.attachToView(this)
             // Yazı ve fotoğraf kopyalama / sürükle-bırak mekanizması şimdilik devre dışı bırakıldı
@@ -443,11 +447,12 @@ private class IslandOverlayComposeView(
     context: Context,
     private val onOutsideTouch: () -> Unit,
     private val onSwipeDownStatusBar: () -> Unit,
-    private val onTouchActiveChanged: (Boolean) -> Unit
+    private val onTouchActiveChanged: (Boolean) -> Unit,
+    private val isExpandedProvider: () -> Boolean
 ) : AbstractComposeView(context) {
 
     private val contentState = mutableStateOf<(@Composable () -> Unit)?>(null)
-    private val swipeDownThresholdPx: Float = 16f * context.resources.displayMetrics.density
+    private val swipeDownThresholdPx: Float = 52f * context.resources.displayMetrics.density
     private var downRawX: Float = 0f
     private var downRawY: Float = 0f
     private var swipeDownDispatched: Boolean = false
@@ -484,7 +489,7 @@ private class IslandOverlayComposeView(
                 onTouchActiveChanged(true)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!swipeDownDispatched) {
+                if (!swipeDownDispatched && !isExpandedProvider()) {
                     val dy = ev.rawY - downRawY
                     val dx = kotlin.math.abs(ev.rawX - downRawX)
                     if (dy >= swipeDownThresholdPx && dy > dx * 1.25f) {

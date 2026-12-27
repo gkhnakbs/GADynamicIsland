@@ -20,10 +20,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
@@ -57,6 +60,10 @@ import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -110,7 +117,8 @@ fun IslandExpandedContent(
     orchestrator: IslandEventOrchestrator,
     modifier: Modifier = Modifier,
     sharedOverlayActiveState: State<Boolean>? = null,
-    sharedAnchors: SharedSlotAnchors? = null
+    sharedAnchors: SharedSlotAnchors? = null,
+    companionPayload: IslandPayload? = null
 ) {
     val topStatusBarClearanceDp = rememberDynamicStatusBarTopDp()
     val isCallPayload = payload is IslandPayload.IncomingCall
@@ -248,6 +256,60 @@ fun IslandExpandedContent(
             )
         }
     }
+
+    if (companionPayload != null && !isCallPayload && !isChargePayload) {
+        val companionDesc = remember(companionPayload) {
+            IslandAccessibilitySemantics.describeCompanionChip(companionPayload)
+        }
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopEnd
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = companionDesc
+                    }
+                    .pointerInput(companionPayload.id) {
+                        detectTapGestures(
+                            onTap = {
+                                orchestrator.switchToCompanionAndSwapOrder()
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(ObsidianRadius.ShapeFullCapsule)
+                        .background(ObsidianColors.SurfaceContainerHigh)
+                        .border(1.dp, ObsidianColors.SubtleWhite08, ObsidianRadius.ShapeFullCapsule)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IslandPayloadBadgeIcon(
+                        payload = companionPayload,
+                        size = 16.dp
+                    )
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.SWAP_HORIZ,
+                        tint = ObsidianColors.OnSurfaceVariant,
+                        size = 13.dp
+                    )
+                    Text(
+                        text = "Geç",
+                        color = ObsidianColors.OnSurface,
+                        style = ObsidianTypography.LabelSm,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -329,6 +391,11 @@ internal fun ExpandedMediaCard(
             Row(
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Medya uygulamasını aç: ${media.trackTitle}"
+                    }
                     .pointerInput(media.id) {
                         detectTapGestures(
                             onTap = {
@@ -440,10 +507,12 @@ internal fun ExpandedMediaCard(
 
         // Orta Alt: Dokunmatik & Sürüklenebilir (Interactive Seek/Scrub) GPU Scrubber Bar + Tabular Süreler
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val scrubberHeightDp = if (!media.lyricsLine.isNullOrBlank()) 36.dp else 48.dp
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(20.dp)
+                    .height(scrubberHeightDp)
+                    .semantics { contentDescription = "Oynatma konumu" }
                     .pointerInput(timelineAnchor) {
                         detectTapGestures { offset ->
                             val widthPx = size.width.toFloat().coerceAtLeast(1f)
@@ -573,18 +642,14 @@ internal fun ExpandedMediaCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Sol: Favorite Heart Button
+            // Sol: Favorite Heart Button (>=48dp touch target)
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (media.isFavorite) {
-                            ObsidianColors.PrimaryContainer.copy(alpha = 0.16f)
-                        } else {
-                            Color.Transparent
-                        }
-                    )
+                    .size(48.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = if (media.isFavorite) "Favorilerden çıkar" else "Favorilere ekle"
+                    }
                     .pointerInput(media.id, media.isFavorite) {
                         detectTapGestures(
                             onTap = {
@@ -594,33 +659,50 @@ internal fun ExpandedMediaCard(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.FAVORITE,
-                    tint = if (media.isFavorite) ObsidianColors.PrimaryContainer else ObsidianColors.OnSurfaceVariant,
-                    size = 18.dp
-                )
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (media.isFavorite) {
+                                ObsidianColors.PrimaryContainer.copy(alpha = 0.16f)
+                            } else {
+                                Color.Transparent
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.FAVORITE,
+                        tint = if (media.isFavorite) ObsidianColors.PrimaryContainer else ObsidianColors.OnSurfaceVariant,
+                        size = 18.dp
+                    )
+                }
             }
 
-            // Merkez: Önceki, Oynat/Duraklat (Beyaz Parlak Daire), Sonraki
+            // Merkez: Önceki, Oynat/Duraklat (Beyaz Parlak Daire), Sonraki (>=48dp touch targets)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 MediaTransportIconButton(
                     symbol = ObsidianSymbol.SKIP_PREVIOUS,
                     isPrimary = false,
+                    contentDesc = "Önceki parça",
                     onClick = { IslandServiceBridge.dispatchMediaSkipPrevious() }
                 )
 
                 MediaTransportIconButton(
                     symbol = if (media.isPlaying) ObsidianSymbol.PAUSE else ObsidianSymbol.PLAY,
                     isPrimary = true,
+                    contentDesc = if (media.isPlaying) "Duraklat" else "Oynat",
                     onClick = { IslandServiceBridge.dispatchMediaTogglePlayPause() }
                 )
 
                 MediaTransportIconButton(
                     symbol = ObsidianSymbol.SKIP_NEXT,
                     isPrimary = false,
+                    contentDesc = "Sonraki parça",
                     onClick = { IslandServiceBridge.dispatchMediaSkipNext() }
                 )
             }
@@ -648,24 +730,35 @@ internal fun ExpandedMediaCard(
 private fun MediaTransportIconButton(
     symbol: ObsidianSymbol,
     isPrimary: Boolean,
+    contentDesc: String,
     onClick: () -> Unit
 ) {
-    val boxSize = if (isPrimary) 36.dp else 30.dp
+    val visualSize = if (isPrimary) 36.dp else 30.dp
     Box(
         modifier = Modifier
-            .size(boxSize)
-            .clip(CircleShape)
-            .background(if (isPrimary) ObsidianColors.OnSurface else Color.Transparent)
+            .size(48.dp)
+            .semantics {
+                role = Role.Button
+                contentDescription = contentDesc
+            }
             .pointerInput(symbol) {
                 detectTapGestures(onTap = { onClick() })
             },
         contentAlignment = Alignment.Center
     ) {
-        ObsidianSymbolGlyph(
-            symbol = symbol,
-            tint = if (isPrimary) ObsidianColors.Surface else ObsidianColors.OnSurface,
-            size = if (isPrimary) 20.dp else 18.dp
-        )
+        Box(
+            modifier = Modifier
+                .size(visualSize)
+                .clip(CircleShape)
+                .background(if (isPrimary) ObsidianColors.OnSurface else Color.Transparent),
+            contentAlignment = Alignment.Center
+        ) {
+            ObsidianSymbolGlyph(
+                symbol = symbol,
+                tint = if (isPrimary) ObsidianColors.Surface else ObsidianColors.OnSurface,
+                size = if (isPrimary) 20.dp else 18.dp
+            )
+        }
     }
 }
 
@@ -693,6 +786,11 @@ internal fun ExpandedNavigationCard(
             Row(
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Navigasyon uygulamasını aç"
+                    }
                     .pointerInput(navigation.id, navigation.contentIntent) {
                         if (navigation.contentIntent != null) {
                             detectTapGestures(
@@ -759,22 +857,32 @@ internal fun ExpandedNavigationCard(
                 }
             }
 
-            // Sağ Üst: Küçültme / Pusula İkonu
+            // Sağ Üst: Küçültme / Pusula İkonu (>=48dp touch target)
             Box(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(ObsidianColors.SurfaceContainerLow)
+                    .size(48.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Adayı daralt"
+                    }
                     .pointerInput(Unit) {
                         detectTapGestures(onTap = { orchestrator.collapseToCompact() })
                     },
                 contentAlignment = Alignment.Center
             ) {
-                ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.NAVIGATION,
-                    tint = ObsidianColors.OnSurfaceVariant,
-                    size = 15.dp
-                )
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.SurfaceContainerLow),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.NAVIGATION,
+                        tint = ObsidianColors.OnSurfaceVariant,
+                        size = 15.dp
+                    )
+                }
             }
         }
 
@@ -827,12 +935,14 @@ internal fun ExpandedNavigationCard(
                 }
             }
 
-            // Sağ Alt: Rotayı Bitir / Gizle (Close) Kırmızı Dairesel Buton
+            // Sağ Alt: Rotayı Bitir / Gizle (Close) Kırmızı Dairesel Buton (>=48dp touch target)
             Box(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(ObsidianColors.ErrorContainer)
+                    .size(48.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Navigasyonu gizle"
+                    }
                     .pointerInput(navigation.id) {
                         detectTapGestures(
                             onTap = {
@@ -846,11 +956,19 @@ internal fun ExpandedNavigationCard(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.CLOSE,
-                    tint = ObsidianColors.OnErrorContainer,
-                    size = 14.dp
-                )
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.ErrorContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.CLOSE,
+                        tint = ObsidianColors.OnErrorContainer,
+                        size = 14.dp
+                    )
+                }
             }
         }
     }
@@ -953,6 +1071,11 @@ internal fun ExpandedIncomingCallCard(
         Row(
             modifier = Modifier
                 .weight(1f, fill = false)
+                .heightIn(min = 48.dp)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "Arama uygulamasını aç: ${call.callerName}"
+                }
                 .pointerInput(call.id, call.contentIntent) {
                     detectTapGestures(
                         onTap = {
@@ -1029,12 +1152,17 @@ internal fun ExpandedIncomingCallCard(
         Spacer(modifier = Modifier.width(10.dp))
 
         // Sağ Aksiyon Kümesi: Kalıcı bileşim (Persistent Composition) + 120Hz Phase-Skipping Katmanlar
-        val totalActionsWidth = ObsidianMetrics.ExpandedCallActionSize * 2 +
+        val touchActionSize = maxOf(
+            ObsidianMetrics.ExpandedCallActionSize,
+            IslandGestureKinematics.MIN_TOUCH_TARGET_DP.dp
+        )
+        val centerToCenterDist = ObsidianMetrics.ExpandedCallActionSize +
             ObsidianMetrics.ExpandedCallActionSpacing
+        val totalActionsWidth = centerToCenterDist + touchActionSize
         Box(
             modifier = Modifier.size(
                 width = totalActionsWidth,
-                height = ObsidianMetrics.ExpandedCallActionSize
+                height = touchActionSize
             )
         ) {
             // Slot 1 (Aktif Görüşmede): Hoparlör Butonu
@@ -1051,6 +1179,7 @@ internal fun ExpandedIncomingCallCard(
                 },
                 symbol = ObsidianSymbol.VOLUME_UP,
                 size = ObsidianMetrics.ExpandedCallActionSize,
+                contentDesc = if (call.isSpeakerphoneOn) "Hoparlörü kapat" else "Hoparlörü aç",
                 enabled = call.isOngoing,
                 onClick = {
                     IslandServiceBridge.dispatchToggleCallSpeakerphone(context, call)
@@ -1072,6 +1201,7 @@ internal fun ExpandedIncomingCallCard(
                 iconTint = Color.White,
                 symbol = ObsidianSymbol.CALL,
                 size = ObsidianMetrics.ExpandedCallActionSize,
+                contentDesc = "Aramayı yanıtla",
                 enabled = !call.isOngoing,
                 onClick = {
                     IslandServiceBridge.dispatchAnswerCall(
@@ -1097,6 +1227,7 @@ internal fun ExpandedIncomingCallCard(
                 iconTint = Color.White,
                 symbol = ObsidianSymbol.CALL_END,
                 size = ObsidianMetrics.ExpandedCallActionSize,
+                contentDesc = if (call.isOngoing) "Aramayı sonlandır" else "Aramayı reddet",
                 enabled = true,
                 onClick = {
                     IslandServiceBridge.dispatchDeclineOrEndCall(context, call)
@@ -1197,60 +1328,73 @@ private fun CallCircleActionButton(
     iconTint: Color,
     symbol: ObsidianSymbol,
     size: Dp,
+    contentDesc: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true
 ) {
     val currentOnClick by rememberUpdatedState(onClick)
     val pressScaleAnim = remember { Animatable(1f) }
+    val touchSize = maxOf(size, IslandGestureKinematics.MIN_TOUCH_TARGET_DP.dp)
     val tapModifier = if (enabled) {
-        Modifier.pointerInput(symbol) {
-            detectTapGestures(
-                onPress = {
-                    coroutineScope {
-                        val downJob = launch {
-                            pressScaleAnim.animateTo(
-                                targetValue = 0.94f,
-                                animationSpec = spring(stiffness = 800f)
-                            )
-                        }
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            downJob.cancel()
-                            launch {
+        Modifier
+            .semantics {
+                role = Role.Button
+                contentDescription = contentDesc
+            }
+            .pointerInput(symbol) {
+                detectTapGestures(
+                    onPress = {
+                        coroutineScope {
+                            val downJob = launch {
                                 pressScaleAnim.animateTo(
-                                    targetValue = 1f,
-                                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f)
+                                    targetValue = 0.94f,
+                                    animationSpec = spring(stiffness = 800f)
                                 )
                             }
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                downJob.cancel()
+                                launch {
+                                    pressScaleAnim.animateTo(
+                                        targetValue = 1f,
+                                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f)
+                                    )
+                                }
+                            }
                         }
-                    }
-                },
-                onTap = { currentOnClick() }
-            )
-        }
+                    },
+                    onTap = { currentOnClick() }
+                )
+            }
     } else {
         Modifier
     }
     Box(
         modifier = modifier
-            .size(size)
+            .size(touchSize)
             .graphicsLayer {
                 val s = pressScaleAnim.value
                 scaleX = s
                 scaleY = s
             }
-            .clip(CircleShape)
-            .background(backgroundColor)
             .then(tapModifier),
         contentAlignment = Alignment.Center
     ) {
-        ObsidianSymbolGlyph(
-            symbol = symbol,
-            tint = iconTint,
-            size = 20.dp
-        )
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(backgroundColor),
+            contentAlignment = Alignment.Center
+        ) {
+            ObsidianSymbolGlyph(
+                symbol = symbol,
+                tint = iconTint,
+                size = 20.dp
+            )
+        }
     }
 }
 
@@ -1481,12 +1625,14 @@ internal fun ExpandedTimerCard(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(ObsidianColors.SurfaceContainerLow)
+                        .size(48.dp)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = if (timer.isPaused) "Zamanlayıcıyı başlat" else "Zamanlayıcıyı duraklat"
+                        }
                         .pointerInput(timer.isPaused) {
                             detectTapGestures(
                                 onTap = {
@@ -1496,62 +1642,91 @@ internal fun ExpandedTimerCard(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    ObsidianSymbolGlyph(
-                        symbol = if (timer.isPaused) ObsidianSymbol.PLAY else ObsidianSymbol.PAUSE,
-                        tint = ObsidianColors.OnSurface,
-                        size = 14.dp
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(ObsidianColors.SurfaceContainerLow),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ObsidianSymbolGlyph(
+                            symbol = if (timer.isPaused) ObsidianSymbol.PLAY else ObsidianSymbol.PAUSE,
+                            tint = ObsidianColors.OnSurface,
+                            size = 14.dp
+                        )
+                    }
                 }
 
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(ObsidianColors.SurfaceContainerLow)
+                        .size(48.dp)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = "Zamanlayıcıyı kapat"
+                        }
                         .pointerInput(Unit) {
                             detectTapGestures(onTap = { orchestrator.updateTimer(null) })
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    ObsidianSymbolGlyph(
-                        symbol = ObsidianSymbol.REPLAY,
-                        tint = ObsidianColors.OnSurface,
-                        size = 14.dp
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(ObsidianColors.SurfaceContainerLow),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ObsidianSymbolGlyph(
+                            symbol = ObsidianSymbol.REPLAY,
+                            tint = ObsidianColors.OnSurface,
+                            size = 14.dp
+                        )
+                    }
                 }
             }
         }
 
         Column(
             horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = "5 dk sonra",
                 color = ObsidianColors.OnSurfaceVariant,
                 style = ObsidianTypography.LabelSmTabular
             )
-            Row(
+            Box(
                 modifier = Modifier
-                    .clip(ObsidianRadius.ShapeFullCapsule)
-                    .background(ObsidianColors.PrimaryContainer)
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Toplantıya katıl"
+                    }
                     .pointerInput(Unit) {
                         detectTapGestures(onTap = { orchestrator.collapseToCompact() })
-                    }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.VIDEOCAM,
-                    tint = ObsidianColors.OnPrimaryContainer,
-                    size = 14.dp
-                )
-                Text(
-                    text = "Meet'e Katıl",
-                    color = ObsidianColors.OnPrimaryContainer,
-                    style = ObsidianTypography.LabelSmTabular
-                )
+                Row(
+                    modifier = Modifier
+                        .clip(ObsidianRadius.ShapeFullCapsule)
+                        .background(ObsidianColors.PrimaryContainer)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.VIDEOCAM,
+                        tint = ObsidianColors.OnPrimaryContainer,
+                        size = 14.dp
+                    )
+                    Text(
+                        text = "Meet'e Katıl",
+                        color = ObsidianColors.OnPrimaryContainer,
+                        style = ObsidianTypography.LabelSmTabular
+                    )
+                }
             }
         }
     }
@@ -1637,12 +1812,14 @@ internal fun ExpandedTransientAlertCard(
                     }
                 )
 
-                // Power Toggle Button
+                // Power Toggle Button (>=48dp touch target)
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(ObsidianColors.SurfaceContainerLow)
+                        .size(48.dp)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = if (torchState.isEnabled) "El fenerini kapat" else "El fenerini aç"
+                        }
                         .pointerInput(torchState.isEnabled) {
                             detectTapGestures(
                                 onTap = {
@@ -1657,19 +1834,28 @@ internal fun ExpandedTransientAlertCard(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    ObsidianSymbolGlyph(
-                        symbol = ObsidianSymbol.POWER_SETTINGS_NEW,
-                        tint = if (torchState.isEnabled) ObsidianColors.TertiaryContainer else ObsidianColors.OnSurfaceVariant,
-                        size = 18.dp
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(ObsidianColors.SurfaceContainerLow),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ObsidianSymbolGlyph(
+                            symbol = ObsidianSymbol.POWER_SETTINGS_NEW,
+                            tint = if (torchState.isEnabled) ObsidianColors.TertiaryContainer else ObsidianColors.OnSurfaceVariant,
+                            size = 18.dp
+                        )
+                    }
                 }
             }
 
-            // Orta Satır: Hassas Kaydırma Rayı (Continuous Scrubber Rail)
+            // Orta Satır: Hassas Kaydırma Rayı (Continuous Scrubber Rail, 48dp touch height)
             Spacer(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(18.dp)
+                    .height(48.dp)
+                    .semantics { contentDescription = "El feneri parlaklığı" }
                     .pointerInput(Unit) {
                         detectTapGestures { offset ->
                             val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
@@ -1686,17 +1872,25 @@ internal fun ExpandedTransientAlertCard(
                         }
                     }
                     .drawWithCache {
-                        val corner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
+                        val railH = 18.dp.toPx()
+                        val corner = CornerRadius(railH * 0.5f, railH * 0.5f)
                         val trackColor = ObsidianColors.SurfaceContainerLow
                         val activeColor = ObsidianColors.TertiaryContainer
                         onDrawBehind {
+                            val topY = (size.height - railH) * 0.5f
                             val fraction = dragFractionState.floatValue
-                            drawRoundRect(color = trackColor, cornerRadius = corner)
+                            drawRoundRect(
+                                color = trackColor,
+                                topLeft = Offset(0f, topY),
+                                size = Size(size.width, railH),
+                                cornerRadius = corner
+                            )
                             val fillW = (size.width * fraction).coerceIn(0f, size.width)
                             if (fillW > 0f) {
                                 drawRoundRect(
                                     color = activeColor,
-                                    size = Size(fillW, size.height),
+                                    topLeft = Offset(0f, topY),
+                                    size = Size(fillW, railH),
                                     cornerRadius = corner
                                 )
                             }
@@ -1792,11 +1986,17 @@ internal fun ExpandedTransientAlertCard(
 
         Spacer(modifier = Modifier.width(8.dp))
 
-        Row(
+        Box(
             modifier = Modifier
-                .clip(ObsidianRadius.ShapeFullCapsule)
-                .background(ObsidianColors.SurfaceContainerLow)
-                .border(1.dp, alert.accentColor.copy(alpha = 0.45f), ObsidianRadius.ShapeFullCapsule)
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = if (isCopyableOtp) {
+                        "Doğrulama kodunu kopyala: ${alert.badgeText}"
+                    } else {
+                        "Adayı daralt"
+                    }
+                }
                 .pointerInput(alert.id, alert.copyableText) {
                     detectTapGestures(
                         onTap = {
@@ -1807,22 +2007,30 @@ internal fun ExpandedTransientAlertCard(
                             }
                         }
                     )
-                }
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                },
+            contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = alert.badgeText,
-                color = alert.accentColor,
-                style = ObsidianTypography.LabelLgTabular
-            )
-            if (isCopyableOtp) {
-                ObsidianSymbolGlyph(
-                    symbol = ObsidianSymbol.CONTENT_COPY,
-                    tint = alert.accentColor,
-                    size = 15.dp
+            Row(
+                modifier = Modifier
+                    .clip(ObsidianRadius.ShapeFullCapsule)
+                    .background(ObsidianColors.SurfaceContainerLow)
+                    .border(1.dp, alert.accentColor.copy(alpha = 0.45f), ObsidianRadius.ShapeFullCapsule)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = alert.badgeText,
+                    color = alert.accentColor,
+                    style = ObsidianTypography.LabelLgTabular
                 )
+                if (isCopyableOtp) {
+                    ObsidianSymbolGlyph(
+                        symbol = ObsidianSymbol.CONTENT_COPY,
+                        tint = alert.accentColor,
+                        size = 15.dp
+                    )
+                }
             }
         }
     }
@@ -1908,7 +2116,8 @@ internal fun SteppedTorchBarsControl(
 ) {
     Spacer(
         modifier = modifier
-            .size(width = 66.dp, height = 26.dp)
+            .size(width = 66.dp, height = 48.dp)
+            .semantics { contentDescription = "Kademeli el feneri parlaklığı" }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
                     val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
@@ -1923,6 +2132,8 @@ internal fun SteppedTorchBarsControl(
                 }
             }
             .drawWithCache {
+                val visualH = 26.dp.toPx()
+                val visualBottomY = (size.height + visualH) * 0.5f
                 val barCount = 7
                 val barWidth = 6.dp.toPx()
                 val gap = (size.width - barWidth * barCount) / (barCount - 1).coerceAtLeast(1)
@@ -1932,8 +2143,8 @@ internal fun SteppedTorchBarsControl(
                 onDrawBehind {
                     val activeBars = (fraction * barCount).roundToInt().coerceIn(0, barCount)
                     for (i in 0 until barCount) {
-                        val barH = size.height * heightFactors[i]
-                        val topY = size.height - barH
+                        val barH = visualH * heightFactors[i]
+                        val topY = visualBottomY - barH
                         val leftX = i * (barWidth + gap)
                         val isLit = i < activeBars
                         drawRoundRect(
@@ -2124,7 +2335,7 @@ internal fun ExpandedNotchShelfCard(
                 }
             }
 
-            // Slot 3: Yapıştır / Temizle Hedefi
+            // Slot 3: Yapıştır / Temizle Hedefi (>=48dp touch height + TalkBack semantics)
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -2132,6 +2343,10 @@ internal fun ExpandedNotchShelfCard(
                     .clip(ObsidianRadius.ShapeArtwork14)
                     .background(ObsidianColors.SurfaceContainerLow.copy(alpha = 0.65f))
                     .border(1.dp, ObsidianColors.SubtleWhite06, ObsidianRadius.ShapeArtwork14)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Yapıştır veya rafı küçült"
+                    }
                     .pointerInput(Unit) {
                         detectTapGestures(
                             onTap = { orchestrator.collapseToCompact() },
@@ -2194,17 +2409,27 @@ internal fun SmallActionPill(
     val currentOnClick by rememberUpdatedState(onClick)
     Box(
         modifier = Modifier
-            .clip(ObsidianRadius.ShapeFullCapsule)
-            .background(color)
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+            }
             .pointerInput(label) {
                 detectTapGestures(onTap = { currentOnClick() })
-            }
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            },
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = label,
-            color = textColor,
-            style = ObsidianTypography.LabelSm
-        )
+        Box(
+            modifier = Modifier
+                .clip(ObsidianRadius.ShapeFullCapsule)
+                .background(color)
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = label,
+                color = textColor,
+                style = ObsidianTypography.LabelSm
+            )
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Dynamic Island Optimization — Main Goal & Phase 0 Audit
 
-> **Status:** Phase 2 Complete (Measured on Release/Benchmark Build) — Awaiting User Approval before Phase 3  
+> **Status:** Phase 4 Complete (Measured on Release/Benchmark Build) — Awaiting User Approval before Phase 5  
 > **Rule:** Do **NOT** rewrite the project. Optimize incrementally, one small reviewable phase at a time. Measure every phase on a **release build** (Macrobenchmark `FrameTimingMetric`, Perfetto, recomposition counts, idle CPU). Never claim an unmeasured improvement.
 
 ---
@@ -162,6 +162,18 @@ Each phase ships as a small, reviewable change and is verified on a **release bu
    - `geist_bold.ttf` (`90852` B): `GSUB=True`, `tnum=True`
    - `geist_extrabold.ttf` (`90796` B): `GSUB=True`, `tnum=True`
 3. **Gestures:** Switch to iOS mapping (**Tap = open source app, Long press = expand**). Move the current long-press secondary action into the expanded view as a visible control so no feature is lost. When idle (no activity), the idle pill only gives press feedback. Show a one-time hint about long press for existing users.
+
+---
+
+## Future Features Backlog (Sonra Bakılacak)
+1. **Timer Özelliği:** Dinamik Ada için kapsamlı zamanlayıcı (timer) özelliği eklenecek (detaylar sonradan planlanacak).
+2. **Boşta (Idle) Ada → Uygulama Kısayol Erişim Menüsü:**
+   - Dinamik Ada boşta (`Idle`) iken tıklanınca kullanıcının seçtiği uygulamalara hızlı erişim sağlayan bir kısayol menüsü açılacak.
+   - Kullanıcı henüz hiç uygulama seçmemişse adadaki bu menüde uygulama eklemek için **`+` butonu** görünecek.
+   - *(Not: Bu özellik eklendiğinde Confirmed Decision #3'teki "Idle pill only gives press feedback" davranışı, Idle tap'te kısayol menüsünü açacak şekilde güncellenecek.)*
+3. **Yeni Tasarım:** medya oynatıcı modunda şarkı kapağınının olduüu yerdeki arkaplan rengi kutucuğun dışına çıkıyor köşelerde. Aslında direkt şu tasarım ile değiştir. sorunsuz bir
+  şekilde tasarımı eksiksiz geçir. kod olarak kontrol et telefonda ben kontrol ederim
+  "https://stitch.google.com/projects/15972361485351062660?node-id=node_ba24a360d93e46d080e4b43cd8eafb09".
 
 ---
 
@@ -336,5 +348,42 @@ Each phase ships as a small, reviewable change and is verified on a **release bu
 
 ---
 
+## Phase 4 Results — Tactile Interaction, 1:1 Rubber-Band Gestures, Haptics & Accessibility
+
+**Locked Phase 3 Decision:** `incomingBlurMaxDp = 0f` default (4-step quantized quadratic blur path remains live-tunable `0..12 dp` in the hidden Motion Debug Panel).
+
+### Summary of Changes
+- **Pure gesture kinematics, haptics & TalkBack helpers** ([IslandGestureKinematics.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/ui/IslandGestureKinematics.kt)): 1-frame `1.03` touch-down scale constants, rubber-band damping, collapse-up (`40 dp`) & horizontal dismiss (`56 dp`) thresholds, velocity handoff with `NaN`/`Infinity` guards, rising-edge `ThresholdHapticLatch` (`0.70` hysteresis), API-34+ `GESTURE_THRESHOLD_ACTIVATE` / API 31–33 `CLOCK_TICK` haptics (no deprecated `FLAG_IGNORE_GLOBAL_SETTING`), and Turkish TalkBack `contentDescription`/`stateDescription` builders.
+- **Unified untransformed gesture engine** ([DynamicIslandHost.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/ui/DynamicIslandHost.kt)): moved `.pointerInput(Unit)` onto the root `Box` *before* `.graphicsLayer { ... }` so 1:1 drag coordinates stay in untransformed window space; synchronous `liveDragXPx`/`liveDragYPx`/`isDraggingGesture` updates avoid coroutine allocations on `ACTION_MOVE`; iOS gesture mapping (tap → open source app, long-press → expand + haptic, swipe up / tap outside → collapse, horizontal swipe → dismiss / restore); TalkBack semantics & `customActions`; `≥48 dp` hit regions including centered Split droplet.
+- **Companion switcher, expanded targets & one-time hint** ([IslandEventOrchestrator.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/orchestrator/IslandEventOrchestrator.kt), [IslandExpandedContent.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/ui/IslandExpandedContent.kt), [ObsidianSymbolGlyph.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/ui/ObsidianSymbolGlyph.kt), [RichNotificationParser.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/notification/RichNotificationParser.kt), [IslandPreferences.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/core/IslandPreferences.kt), [IslandServiceBridge.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/core/IslandServiceBridge.kt), [MainActivity.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/MainActivity.kt)): added `dismissedOrder` / `canRestoreDismissed` / `switchToCompanionAndSwapOrder()`, top-end `"Geç"` companion switcher pill (zero extra wrapper `Box` when `companionPayload == null`), `SWAP_HORIZ` glyph, `contentIntent`/`packageName` on `Timer`/`Delivery`/`TransientSystemAlert`, `≥48 dp` touch targets & TalkBack labels across expanded cards, and dismissible `"Yeni Hareketler"` hint banner (+ `"İpucunu Sıfırla"` in `MotionDebugPanelCard`).
+- **Windowing & service hardening** ([IslandWindowController.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/core/IslandWindowController.kt), [IslandAccessibilityService.kt](app/src/main/java/com/gkhnakbs/gadynamicisland/core/ui/island/service/IslandAccessibilityService.kt)): shared `computeWindowSizePx(...)` with `48 dp` min interactive height & per-profile horizontal drag buffers; `IMPORTANT_FOR_ACCESSIBILITY_YES` on `IslandOverlayComposeView`; disabled shade-pull hijack while expanded and raised swipe-down threshold to `52 dp`.
+- **Benchmark harness & isolation** ([IslandBenchmarkDriver.kt](app/src/benchmark/java/com/gkhnakbs/gadynamicisland/benchmark/IslandBenchmarkDriver.kt), [DynamicIslandMacrobenchmark.kt](benchmark/src/main/java/com/gkhnakbs/gadynamicisland/benchmark/DynamicIslandMacrobenchmark.kt), [DeviceEnvironmentController.kt](benchmark/src/main/java/com/gkhnakbs/gadynamicisland/benchmark/DeviceEnvironmentController.kt)): added `gestureTouchDragDismiss` (frame-aligned synthetic 1:1 dismiss → restore → expand → swipe-up collapse), isolated `com.gkhnakbs.gadynamicisland/` from `enabled_notification_listeners` during benchmarks (restored in `restore()`), and fixed `svc power stayon usb` → `svc power stayon true` (removing `svc power stayon false` so `stay_on_while_plugged_in` is preserved).
+
+### Phase 3 vs Phase 4 — Final Installed APKs (`RFCW712V39X`, 10/10 Tests × 10 Iters, `Thermal Status: 0`, `120.0 Hz`, 0 Errors)
+
+- **Environment:** `SM-S911B` (Android 17 / API 37), `120.0 Hz` locked (`mActiveRenderFrameRate=120.00001Hz`), `Thermal Status: 0`, battery `100%`, `30.2–33.4°C`, `AC powered: true`.
+- **Runs:** Executed via `am instrument` on identical final Phase 4 APKs (solo `gestureTouchDragDismiss`, Batch A: 5 scenarios, Batch B: 4 scenarios). *(Note: running `am instrument` without `-e additionalTestOutputDir` reports `frameCount`, `cpuMs`, and `overrunMs` percentiles directly in `INSTRUMENTATION_STATUS` without emitting a raw `benchmarkData.json`; therefore exact `overrun > 0%` is omitted rather than estimated, and upper bounds implied by negative `ovP90`/`ovP95` are noted explicitly.)*
+
+| Scenario | `cpuMs` p50 / p90 / p95 / p99 (P3 Avg → **P4**) | `overrunMs` p50 / p90 / p95 / p99 (P3 Avg → **P4**) | `ov > 0%` Bound | `frameCount` (P3 → **P4**) | Recomps (`host/cmp/med/tmr/spl`) | `a11yEvents` |
+|---|---|---|---|---|---|---|
+| `expandCollapseMorph` | `4.094 / 6.650 / 7.705 / 12.261` → **`4.265 / 6.642 / 7.588 / 11.914`** (**p90 PASS ≤8.25**) | `-1.264 / +1.084 / +4.094 / +18.978` → **`-1.240 / -0.494 / +0.777 / +18.347`** | **`< 10%`** (`ovP90 < 0`, **PASS ≤12.5%**) | `788.0` → `785.5` | **`12 / 0 / 4 / 0 / 0`** | `1` |
+| `splitMergeDetach` | `4.516 / 5.967 / 6.799 / 12.182` → **`4.604 / 6.435 / 6.740 / 9.895`** (p99 **`-2.287 ms`**) | `-1.431 / -0.674 / +0.246 / +18.637` → **`-1.750 / -0.665 / -0.254 / +18.092`** | **`< 5%`** (`ovP95 < 0`) | `609.2` → `606.5` | `16 / 8 / 0 / 0 / 0` | `1` |
+| `steadyExpandedMedia` | `3.583 / 6.497 / 6.890 / 7.746` → **`3.401 / 6.444 / 6.752 / 7.394`** (all percentiles better) | `-3.162 / +0.205 / +0.773 / +2.263` → **`-3.316 / -0.213 / +0.402 / +1.450`** | **`< 10%`** (`ovP90 < 0`) | `109.0` → `105.0` | **`0 / 0 / 0 / 0 / 0`** | **`0`** |
+| `steadyExpandedTimer` | `4.371 / 7.438 / 7.680 / 8.127` → **`4.246 / 7.094 / 7.401 / 7.869`** (all percentiles better) | `-1.944 / +1.674 / +2.297 / +7.297` → **`-2.027 / +2.061 / +9.080 / +10.397`** | Not emitted (`ovP90 > 0`) | `32.5` → `31.0` | **`0 / 0 / 0 / 0 / 0`** | **`0`** |
+| `interruptMidFlightMorph` | `4.606 / 7.521 / 9.395 / 15.337` → **`4.718 / 6.668 / 8.322 / 16.173`** (p90 **`-0.853 ms`**) | `-1.080 / +4.451 / +7.385 / +25.495` → **`-1.228 / -0.355 / +7.221 / +22.715`** | **`< 10%`** (`ovP90 < 0`) | `1563.0` → `1558.0` | `32 / 0 / 8 / 0 / 0` | `5–6` |
+| `gestureTouchDragDismiss` | — → **`3.079 / 6.571 / 7.707 / 10.984`** (**10/10 PASS**) | — → **`-1.365 / -0.546 / +0.812 / +10.218`** | **`< 10%`** (`ovP90 < 0`) | — → `391.0` | **`5 / 1 / 1 / 0 / 0`** (**0 drag recomps**) | `3` |
+| `idleAccessibilityBound` | `frames=0/0/0`, `cpuMs=0.00/10.00/20.00` | — | `0` frames | **`0`** | — | **`0 / 0`** |
+| `idlePillVisibleBound` | `frames=0/0/0`, `cpuMs=0.00/10.00/10.00` | — | `0` frames | **`0`** | — | **`0 / 0`** |
+
+- **`TabularDigitsCanvas.draw` trace cost (P3 Avg → P4 median):**
+  - **Media (`steady_expanded_media`, 3.0s):** avg `0.144 → 0.169 ms` (min `0.129`, max `0.195`), count `26.0` (min `26.0`, max `28.0`), sum `3.753 → 4.402 ms` (`frameCount` median `104.0`, `cpu` `3.384 / 6.432 / 6.852 / 7.454 ms`, `ov` `-3.241 / -0.170 / +0.549 / +1.396 ms`).
+  - **Timer (`steady_expanded_timer`, 3.0s):** avg `0.261 → 0.279 ms` (min `0.242`, max `0.305`), count `32.0` (min `32.0`, max `33.0`), sum `8.716 → 9.054 ms` (`frameCount` median `31.0`, `cpu` `4.365 / 7.218 / 7.443 / 8.109 ms`, `ov` `-2.087 / +3.085 / +9.851 / +10.764 ms`).
+- **Root cause fixed during Phase 4 verification:**
+  - `gestureTouchDragDismiss` initially timed out on `step3_expand` after Perfetto SQL showed `VRI[]@bd7a33d-Not drawing due to screen off` at `t = 1.919 s` (`AC powered: true, USB powered: false` caused `svc power stayon usb` to miss AC charging, allowing the 30 s screen timeout to fire). Fixed with `svc power stayon true` and removing `svc power stayon false` from `restore()`.
+- **Unit tests & builds:** `:app:testDebugUnitTest` (`16` suites, `123` tests, `0` failures, `0` errors, incl. `Phase4GesturesHapticsAccessibilityTest`); `:app:assembleRelease`, `:app:assembleBenchmark`, and `:benchmark:assembleBenchmark` all green.
+- **Git state:** Phase 4 changes are intentionally left **uncommitted** in the working tree awaiting user review before Phase 5.
+
+---
+
 ## Open Decisions — Resolved
-Phase 3 complete and verified; **waiting for user review before starting Phase 4 (gestures)**. Optional decision for user: keep `incomingBlurMaxDp = 0f` default (`11.32%` overrun, PASS) vs opt into `4–8 dp` transition blur (`14.49%–15.87%` overrun on S23 Ganesh).
+Phase 3 locked `incomingBlurMaxDp = 0f` default (4-step quantized blur remains live-tunable `0..12 dp` in debug panel). Phase 4 complete and verified (10/10 Macrobenchmark scenarios PASS); **waiting for user review before committing and starting Phase 5 (edge-case & system-state hardening)**.

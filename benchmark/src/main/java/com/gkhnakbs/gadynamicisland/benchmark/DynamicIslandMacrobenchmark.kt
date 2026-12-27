@@ -79,6 +79,15 @@ class DynamicIslandMacrobenchmark {
     )
 
     @Test
+    fun gestureTouchDragDismiss() = runMacroScenario(
+        scenario = SCENARIO_GESTURE_TOUCH_DRAG_DISMISS,
+        expectedTransitions = 4,
+        minOverlayFrames = 60,
+        metrics = listOf(FrameTimingMetric()),
+        expectedFinalUiState = "Compact:Media"
+    )
+
+    @Test
     fun idleAccessibilityBound() {
         val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
         val framesList = mutableListOf<Int>()
@@ -407,6 +416,7 @@ class DynamicIslandMacrobenchmark {
         private const val SCENARIO_STEADY_MEDIA = "steady_expanded_media"
         private const val SCENARIO_STEADY_TIMER = "steady_expanded_timer"
         private const val SCENARIO_SPLIT_MERGE_DETACH = "split_merge_detach"
+        private const val SCENARIO_GESTURE_TOUCH_DRAG_DISMISS = "gesture_touch_drag_dismiss"
         private const val SCENARIO_IDLE = "idle"
         private const val SCENARIO_IDLE_PILL = "idle_pill"
 

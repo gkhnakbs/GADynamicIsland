@@ -309,7 +309,9 @@ class RichNotificationParser(
                 label = title.ifEmpty { effectiveBody.ifEmpty { "Sayaç" } },
                 targetEpochMillis = notification.`when`,
                 isCountDown = isCountDown,
-                isPaused = false
+                isPaused = false,
+                contentIntent = notification.contentIntent,
+                packageName = pkg
             )
         }
 
@@ -354,7 +356,9 @@ class RichNotificationParser(
                 badgeText = otpCode,
                 icon = appIcon,
                 durationMillis = 10_000L,
-                copyableText = otpCode
+                copyableText = otpCode,
+                contentIntent = notification.contentIntent,
+                packageName = pkg
             )
         }
 

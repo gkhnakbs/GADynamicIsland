@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -193,6 +194,7 @@ fun IslandControlPanelScreen(
     val isServiceConnected by IslandServiceBridge.isServiceConnected.collectAsStateWithLifecycle()
     val isNotificationConnected by IslandServiceBridge.isNotificationListenerConnected.collectAsStateWithLifecycle()
     val showIdlePill by IslandServiceBridge.showIdlePillFlow.collectAsStateWithLifecycle()
+    val hasSeenLongPressHint by IslandServiceBridge.hasSeenLongPressHintFlow.collectAsStateWithLifecycle()
 
     var hasAccessibilityPerm by remember {
         mutableStateOf(IslandServiceBridge.hasAccessibilityPermissionInSettings(context))
@@ -408,6 +410,60 @@ fun IslandControlPanelScreen(
                     }
                 }
             )
+
+            AnimatedVisibility(
+                visible = !hasSeenLongPressHint,
+                enter = expandVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                exit = shrinkVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(ObsidianRadius.ShapeBento20)
+                        .background(ObsidianColors.SurfaceContainerLow)
+                        .border(1.dp, ObsidianColors.PrimaryContainer.copy(alpha = 0.35f), ObsidianRadius.ShapeBento20)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Yeni Hareketler",
+                            color = ObsidianColors.PrimaryContainer,
+                            style = ObsidianTypography.TitleMd
+                        )
+                        Text(
+                            text = "Dokun → Uygulamayı aç • Basılı tut → Adayı genişlet • Yukarı kaydır / dışa dokun → Daralt • Yana kaydır → Gizle / Geri getir",
+                            color = ObsidianColors.OnSurfaceVariant,
+                            style = ObsidianTypography.BodySm
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .widthIn(min = 48.dp)
+                            .clip(ObsidianRadius.ShapeCapsule)
+                            .clickable { IslandServiceBridge.markLongPressHintSeen(context) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(ObsidianRadius.ShapeCapsule)
+                                .background(ObsidianColors.PrimaryContainer)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Anladım",
+                                color = ObsidianColors.OnPrimary,
+                                style = ObsidianTypography.LabelSm
+                            )
+                        }
+                    }
+                }
+            }
 
             // Idle Pill visibility setting (Phase 2: visible by default, zero frames & zero wakeups)
             Row(
@@ -642,6 +698,7 @@ private fun ObsidianSpecTopAppBar(
 private fun MotionDebugPanelCard(
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
     val config by IslandMotionTuning.config.collectAsStateWithLifecycle()
     var diagnosticsTick by remember { mutableIntStateOf(0) }
     var diagSummary by remember { mutableStateOf(IslandDiagnostics.snapshotSummary("live")) }
@@ -817,6 +874,22 @@ private fun MotionDebugPanelCard(
                 style = ObsidianTypography.LabelSmTabular,
                 modifier = Modifier.weight(1f)
             )
+            Box(
+                modifier = Modifier
+                    .clip(ObsidianRadius.ShapeCapsule)
+                    .background(ObsidianColors.SurfaceContainerHigh)
+                    .clickable {
+                        IslandServiceBridge.resetLongPressHintForDebug(context)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "İpucunu Sıfırla",
+                    color = ObsidianColors.PrimaryContainer,
+                    style = ObsidianTypography.LabelSm
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
             Box(
                 modifier = Modifier
                     .clip(ObsidianRadius.ShapeCapsule)

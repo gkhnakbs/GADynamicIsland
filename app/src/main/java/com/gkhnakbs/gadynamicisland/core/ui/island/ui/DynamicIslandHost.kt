@@ -11,7 +11,7 @@ import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -23,6 +23,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,11 +48,23 @@ import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -72,6 +85,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -309,6 +323,7 @@ fun DynamicIslandHost(
     }
     val uiState by orchestrator.uiState.collectAsStateWithLifecycle()
     val boundsProfile by orchestrator.windowBoundsProfile.collectAsStateWithLifecycle()
+    val canRestoreDismissed by orchestrator.canRestoreDismissed.collectAsStateWithLifecycle()
 
     // Retained visual references prevent Frame-0 pops while morphing out
     var lastActiveState by remember { mutableStateOf<IslandUiState?>(null) }
@@ -347,6 +362,7 @@ fun DynamicIslandHost(
 
     val context = LocalContext.current
     val density = LocalDensity.current
+    val hostView = LocalView.current
     val deviceGeometry = rememberDeviceCutoutGeometry()
     val motionConfig by IslandMotionTuning.config.collectAsStateWithLifecycle()
     val reduceMotionEnabled by IslandMotionTuning.reduceMotionEnabled.collectAsStateWithLifecycle()
@@ -440,6 +456,17 @@ fun DynamicIslandHost(
         val horizontalReboundDp = remember { Animatable(0f) }
         val animOffsetXPx = remember { Animatable(deviceGeometry.centerX.toFloat()) }
         val separationGapDp = remember { Animatable(mergedGapDp) }
+
+        // Phase 4: Zero-recomposition tactile gesture animatables (press 1.03 + 1:1 rubber-band drag)
+        val pressScale = remember { Animatable(1f) }
+        val dragOffsetXPx = remember { Animatable(0f) }
+        val dragOffsetYPx = remember { Animatable(0f) }
+        val liveDragXPx = remember { mutableFloatStateOf(0f) }
+        val liveDragYPx = remember { mutableFloatStateOf(0f) }
+        val isDraggingGesture = remember { mutableStateOf(false) }
+        val pressJobRef = remember { arrayOfNulls<Job>(1) }
+        val dragReleaseJobRef = remember { arrayOfNulls<Job>(1) }
+        val hapticLatch = remember { IslandGestureKinematics.ThresholdHapticLatch() }
 
         // Outgoing fast-fade (~100 ms) visibility gates for interruptible content choreography
         val compactVisibilityGate = remember {
@@ -572,7 +599,16 @@ fun DynamicIslandHost(
                 hostMorphJobRef[0]?.cancel()
                 splitMorphJobRef[0]?.cancel()
                 visibilityGateJobRef[0]?.cancel()
+                pressJobRef[0]?.cancel()
+                dragReleaseJobRef[0]?.cancel()
+                hapticLatch.reset()
                 liveVelocities.fill(0f)
+                pressScale.snapTo(1f)
+                dragOffsetXPx.snapTo(0f)
+                dragOffsetYPx.snapTo(0f)
+                liveDragXPx.floatValue = 0f
+                liveDragYPx.floatValue = 0f
+                isDraggingGesture.value = false
                 animWidthDp.snapTo(effectiveCutoutWidthDp)
                 animHeightDp.snapTo(compactHeightDp)
                 animCornerDp.snapTo(50f)
@@ -1126,6 +1162,127 @@ fun DynamicIslandHost(
             }
         }
         val showSplitLayer = activeSplitToRender != null && !isExpanded && retainedExpandedPayload == null
+        val currentReduceMotion by rememberUpdatedState(reduceMotionEnabled)
+        val currentMotionConfig by rememberUpdatedState(motionConfig)
+        val currentShowSplitLayer by rememberUpdatedState(showSplitLayer)
+        val currentCompactHeightDp by rememberUpdatedState(compactHeightDp)
+        val currentHostView by rememberUpdatedState(hostView)
+        val currentContext by rememberUpdatedState(context)
+
+        val (islandContentDesc, islandStateDesc) = remember(uiState, canRestoreDismissed) {
+            IslandAccessibilitySemantics.describeState(uiState, canRestoreDismissed)
+        }
+        val islandSemanticsModifier = Modifier.semantics {
+            contentDescription = islandContentDesc
+            stateDescription = islandStateDesc
+            if (uiState !is IslandUiState.Idle && uiState !is IslandUiState.Hidden) {
+                val isRingingCall = (uiState as? IslandUiState.Expanded)?.payload
+                    ?.let { it is IslandPayload.IncomingCall && !it.isOngoing } == true
+                liveRegion = if (isRingingCall) LiveRegionMode.Assertive else LiveRegionMode.Polite
+            }
+            val actions = mutableListOf<CustomAccessibilityAction>()
+            when (val s = uiState) {
+                IslandUiState.Idle -> {
+                    if (canRestoreDismissed) {
+                        actions.add(
+                            CustomAccessibilityAction("Gizlenen etkinliği geri getir") {
+                                if (orchestrator.restoreLastDismissedPayload()) {
+                                    IslandHaptics.performDismissThresholdTick(hostView)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        )
+                    }
+                }
+                is IslandUiState.Compact -> {
+                    actions.add(
+                        CustomAccessibilityAction("Genişlet") {
+                            IslandHaptics.performExpandThresholdTick(hostView)
+                            IslandServiceBridge.markLongPressHintSeen(context)
+                            orchestrator.expandPayload(s.payload.id)
+                            true
+                        }
+                    )
+                    actions.add(
+                        CustomAccessibilityAction("Uygulamayı aç") {
+                            IslandServiceBridge.dispatchOpenPayloadSourceApp(context, s.payload)
+                        }
+                    )
+                    actions.add(
+                        CustomAccessibilityAction("Gizle") {
+                            if (orchestrator.dismissActivePayload()) {
+                                IslandHaptics.performDismissThresholdTick(hostView)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    )
+                }
+                is IslandUiState.Split -> {
+                    actions.add(
+                        CustomAccessibilityAction("Genişlet") {
+                            IslandHaptics.performExpandThresholdTick(hostView)
+                            IslandServiceBridge.markLongPressHintSeen(context)
+                            orchestrator.expandPayload(s.primary.id)
+                            true
+                        }
+                    )
+                    actions.add(
+                        CustomAccessibilityAction("Uygulamayı aç") {
+                            IslandServiceBridge.dispatchOpenPayloadSourceApp(context, s.primary)
+                        }
+                    )
+                    actions.add(
+                        CustomAccessibilityAction("Sırayı değiştir") {
+                            orchestrator.swapSplitOrder()
+                            true
+                        }
+                    )
+                    actions.add(
+                        CustomAccessibilityAction("Gizle") {
+                            if (orchestrator.dismissActivePayload()) {
+                                IslandHaptics.performDismissThresholdTick(hostView)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    )
+                }
+                is IslandUiState.Expanded -> {
+                    actions.add(
+                        CustomAccessibilityAction("Daralt") {
+                            orchestrator.collapseToCompact()
+                            true
+                        }
+                    )
+                    if (s.companionPayload != null) {
+                        actions.add(
+                            CustomAccessibilityAction("Diğer etkinliğe geç") {
+                                orchestrator.switchToCompanionAndSwapOrder()
+                            }
+                        )
+                    }
+                    actions.add(
+                        CustomAccessibilityAction("Gizle") {
+                            if (orchestrator.dismissActivePayload()) {
+                                IslandHaptics.performDismissThresholdTick(hostView)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    )
+                }
+                IslandUiState.Hidden -> Unit
+            }
+            if (actions.isNotEmpty()) {
+                customActions = actions
+            }
+        }
 
         // Single continuous root Box hosting:
         //  1) Black #000000 squircle mass (+ transition-only metaball droplet when Split)
@@ -1134,6 +1291,475 @@ fun DynamicIslandHost(
             contentAlignment = Alignment.TopCenter,
             modifier = Modifier
                 .fillMaxSize()
+                .then(islandSemanticsModifier)
+                .pointerInput(Unit) {
+                    val minTouchPx = IslandGestureKinematics.MIN_TOUCH_TARGET_DP.dp.toPx()
+                    val dismissThresholdPx = IslandGestureKinematics.DISMISS_HORIZONTAL_THRESHOLD_DP.dp.toPx()
+                    val expandVerticalLinearPx = 44.dp.toPx()
+                    val expandVerticalMaxOverPx = 16.dp.toPx()
+                    val expandDownMaxOverPx = 12.dp.toPx()
+                    val compactVertMaxOverPx = 8.dp.toPx()
+                    val expandedHorizLinearPx = 6.dp.toPx()
+                    val expandedHorizMaxOverPx = 8.dp.toPx()
+                    val compactHorizLinearPx = 8.dp.toPx()
+                    val compactHorizMaxOverPx = 8.dp.toPx()
+                    val idleHorizLinearPx = 6.dp.toPx()
+                    val idleHorizMaxOverPx = 6.dp.toPx()
+                    val touchSlop = viewConfiguration.touchSlop
+                    val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
+
+                    fun releasePressScale() {
+                        pressJobRef[0]?.cancel()
+                        pressJobRef[0] = motionScope.launch {
+                            if (currentReduceMotion) {
+                                pressScale.snapTo(1f)
+                            } else {
+                                pressScale.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = spring(
+                                        dampingRatio = IslandGestureKinematics.TOUCH_RELEASE_SPRING_DAMPING,
+                                        stiffness = currentMotionConfig.effectiveStiffness(
+                                            IslandGestureKinematics.TOUCH_RELEASE_SPRING_STIFFNESS
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    fun snapBackDrag(initialVelXPx: Float = 0f, initialVelYPx: Float = 0f) {
+                        val startX = if (isDraggingGesture.value) liveDragXPx.floatValue else dragOffsetXPx.value
+                        val startY = if (isDraggingGesture.value) liveDragYPx.floatValue else dragOffsetYPx.value
+                        dragReleaseJobRef[0]?.cancel()
+                        dragReleaseJobRef[0] = motionScope.launch {
+                            dragOffsetXPx.snapTo(startX)
+                            dragOffsetYPx.snapTo(startY)
+                            isDraggingGesture.value = false
+                            liveDragXPx.floatValue = 0f
+                            liveDragYPx.floatValue = 0f
+                            if (currentReduceMotion) {
+                                dragOffsetXPx.snapTo(0f)
+                                dragOffsetYPx.snapTo(0f)
+                                return@launch
+                            }
+                            val k = currentMotionConfig.effectiveStiffness(
+                                IslandGestureKinematics.DRAG_SNAPBACK_STIFFNESS
+                            )
+                            coroutineScope {
+                                if (abs(startX) > 0.1f || abs(initialVelXPx) > 1f) {
+                                    launch {
+                                        dragOffsetXPx.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = IslandGestureKinematics.DRAG_SNAPBACK_DAMPING,
+                                                stiffness = k
+                                            ),
+                                            initialVelocity = initialVelXPx
+                                        )
+                                    }
+                                }
+                                if (abs(startY) > 0.1f || abs(initialVelYPx) > 1f) {
+                                    launch {
+                                        dragOffsetYPx.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = IslandGestureKinematics.DRAG_SNAPBACK_DAMPING,
+                                                stiffness = k
+                                            ),
+                                            initialVelocity = initialVelYPx
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    fun settleDragFast(clearX: Boolean, clearY: Boolean) {
+                        val startX = if (isDraggingGesture.value) liveDragXPx.floatValue else dragOffsetXPx.value
+                        val startY = if (isDraggingGesture.value) liveDragYPx.floatValue else dragOffsetYPx.value
+                        dragReleaseJobRef[0]?.cancel()
+                        dragReleaseJobRef[0] = motionScope.launch {
+                            dragOffsetXPx.snapTo(startX)
+                            dragOffsetYPx.snapTo(startY)
+                            isDraggingGesture.value = false
+                            liveDragXPx.floatValue = 0f
+                            liveDragYPx.floatValue = 0f
+                            if (currentReduceMotion) {
+                                if (clearX) dragOffsetXPx.snapTo(0f)
+                                if (clearY) dragOffsetYPx.snapTo(0f)
+                                return@launch
+                            }
+                            coroutineScope {
+                                if (clearX && abs(startX) > 0.1f) {
+                                    launch {
+                                        dragOffsetXPx.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = 0.95f,
+                                                stiffness = currentMotionConfig.effectiveStiffness(520f)
+                                            )
+                                        )
+                                    }
+                                }
+                                if (clearY && abs(startY) > 0.1f) {
+                                    launch {
+                                        dragOffsetYPx.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = 0.95f,
+                                                stiffness = currentMotionConfig.effectiveStiffness(480f)
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    awaitPointerEventScope {
+                        while (true) {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = down.position
+                            val downConsumedByChild = down.isConsumed
+                            val stateAtDown = currentUiState
+                            if (stateAtDown is IslandUiState.Hidden) continue
+
+                            val wPx = (animWidthDp.value + horizontalReboundDp.value)
+                                .dp.toPx().coerceIn(0f, size.width.toFloat())
+                            val hPx = animHeightDp.value.dp.toPx().coerceIn(0f, size.height.toFloat())
+                            val hitHeightPx = maxOf(hPx, minTouchPx)
+                            val offsetX = animOffsetXPx.value
+                            val splitVisible = currentShowSplitLayer && stateAtDown is IslandUiState.Split
+                            val dropletPx = currentCompactHeightDp.dp.toPx()
+                            val gapPx = separationGapDp.value.dp.toPx()
+                            val pillLeftX = if (splitVisible) {
+                                val totalW = (wPx + (gapPx + dropletPx).coerceAtLeast(0f))
+                                    .coerceAtMost(size.width.toFloat())
+                                (((size.width - totalW) * 0.5f) + offsetX)
+                                    .coerceIn(0f, (size.width - wPx).coerceAtLeast(0f))
+                            } else {
+                                (((size.width - wPx) * 0.5f) + offsetX)
+                                    .coerceIn(0f, (size.width - wPx).coerceAtLeast(0f))
+                            }
+
+                            // Check secondary droplet hit region first (>=48dp centered on 37dp droplet)
+                            val dropletHit = if (splitVisible) {
+                                val dropletLeftX = (pillLeftX + wPx + gapPx).coerceAtLeast(pillLeftX)
+                                val dropletCenterX = dropletLeftX + dropletPx * 0.5f
+                                val halfHit = maxOf(dropletPx, minTouchPx) * 0.5f
+                                downPos.x in (dropletCenterX - halfHit)..(dropletCenterX + halfHit) &&
+                                    downPos.y in 0f..maxOf(dropletPx, minTouchPx)
+                            } else {
+                                false
+                            }
+                            val primaryHit = !dropletHit &&
+                                downPos.x in pillLeftX..(pillLeftX + wPx) &&
+                                downPos.y in 0f..hitHeightPx
+
+                            val hitRegion = when {
+                                dropletHit -> 2 // SECONDARY_DROPLET
+                                primaryHit -> 1 // PRIMARY
+                                else -> 0       // OUTSIDE
+                            }
+
+                            if (hitRegion == 0) {
+                                if (stateAtDown is IslandUiState.Expanded && !downConsumedByChild) {
+                                    // Wait for clean up on transparent side gutter to collapse
+                                    var rawDist = 0f
+                                    var cleanUp = false
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) {
+                                            cleanUp = !ch.isConsumed
+                                            break
+                                        }
+                                        rawDist = maxOf(
+                                            rawDist,
+                                            hypot(ch.position.x - downPos.x, ch.position.y - downPos.y)
+                                        )
+                                    }
+                                    if (cleanUp && rawDist < touchSlop) {
+                                        orchestrator.collapseToCompact(fromOutsideTouch = true)
+                                    }
+                                }
+                                continue
+                            }
+
+                            // Retarget mid-flight drag release immediately on touch-down
+                            dragReleaseJobRef[0]?.cancel()
+                            hapticLatch.reset()
+                            val velocityTracker = VelocityTracker()
+                            velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                            // Immediate 1-frame 1.03 touch-down feedback
+                            if (!downConsumedByChild) {
+                                pressJobRef[0]?.cancel()
+                                pressJobRef[0] = motionScope.launch {
+                                    if (currentReduceMotion) {
+                                        pressScale.snapTo(IslandGestureKinematics.TOUCH_DOWN_SCALE)
+                                    } else {
+                                        pressScale.snapTo(IslandGestureKinematics.TOUCH_DOWN_FIRST_FRAME_SCALE)
+                                        pressScale.animateTo(
+                                            targetValue = IslandGestureKinematics.TOUCH_DOWN_SCALE,
+                                            animationSpec = spring(
+                                                dampingRatio = IslandGestureKinematics.TOUCH_DOWN_SPRING_DAMPING,
+                                                stiffness = currentMotionConfig.effectiveStiffness(
+                                                    IslandGestureKinematics.TOUCH_DOWN_SPRING_STIFFNESS
+                                                )
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            var longPressTriggered = false
+                            var abortedForChild = false
+                            var lockedAxis = 0 // 0=NONE, 1=HORIZONTAL, 2=VERTICAL
+                            var rawDx = 0f
+                            var rawDy = 0f
+                            var wasCleanUp = false
+
+                            val longPressJob: Job? = if (
+                                !downConsumedByChild &&
+                                (stateAtDown is IslandUiState.Compact || stateAtDown is IslandUiState.Split)
+                            ) {
+                                motionScope.launch {
+                                    delay(longPressTimeoutMs)
+                                    longPressTriggered = true
+                                    IslandHaptics.performExpandThresholdTick(currentHostView)
+                                    IslandServiceBridge.markLongPressHintSeen(currentContext)
+                                    releasePressScale()
+                                    when (val live = currentUiState) {
+                                        is IslandUiState.Compact -> orchestrator.expandPayload(live.payload.id)
+                                        is IslandUiState.Split -> {
+                                            val expandId = if (hitRegion == 2) live.secondary.id else live.primary.id
+                                            orchestrator.expandPayload(expandId)
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                            } else {
+                                null
+                            }
+
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                velocityTracker.addPosition(ch.uptimeMillis, ch.position)
+
+                                if (ch.isConsumed && lockedAxis == 0) {
+                                    abortedForChild = true
+                                    longPressJob?.cancel()
+                                    break
+                                }
+                                if (!ch.pressed) {
+                                    wasCleanUp = true
+                                    break
+                                }
+                                if (longPressTriggered) {
+                                    ch.consume()
+                                    continue
+                                }
+
+                                rawDx = ch.position.x - downPos.x
+                                rawDy = ch.position.y - downPos.y
+
+                                if (lockedAxis == 0) {
+                                    if (hypot(rawDx, rawDy) > touchSlop) {
+                                        longPressJob?.cancel()
+                                        val wantHorizontal = abs(rawDx) > abs(rawDy) * 1.15f
+                                        if (downConsumedByChild && wantHorizontal) {
+                                            abortedForChild = true
+                                            break
+                                        }
+                                        lockedAxis = if (wantHorizontal) 1 else 2
+                                    } else {
+                                        continue
+                                    }
+                                }
+
+                                val liveState = currentUiState
+                                if (lockedAxis == 2) {
+                                    ch.consume()
+                                    val rubberY = if (liveState is IslandUiState.Expanded) {
+                                        if (rawDy < 0f) {
+                                            IslandGestureKinematics.applyRubberBand(
+                                                rawOffsetPx = rawDy,
+                                                linearLimitPx = expandVerticalLinearPx,
+                                                maxOvershootPx = expandVerticalMaxOverPx
+                                            )
+                                        } else {
+                                            IslandGestureKinematics.applyRubberBand(
+                                                rawOffsetPx = rawDy,
+                                                linearLimitPx = 0f,
+                                                maxOvershootPx = expandDownMaxOverPx,
+                                                coefficient = 0.42f
+                                            )
+                                        }
+                                    } else {
+                                        IslandGestureKinematics.applyRubberBand(
+                                            rawOffsetPx = rawDy,
+                                            linearLimitPx = 0f,
+                                            maxOvershootPx = compactVertMaxOverPx,
+                                            coefficient = 0.35f
+                                        )
+                                    }
+                                    isDraggingGesture.value = true
+                                    liveDragYPx.floatValue = rubberY
+                                } else if (lockedAxis == 1) {
+                                    ch.consume()
+                                    val (linPx, overPx) = when (liveState) {
+                                        is IslandUiState.Expanded -> expandedHorizLinearPx to expandedHorizMaxOverPx
+                                        is IslandUiState.Idle -> idleHorizLinearPx to idleHorizMaxOverPx
+                                        else -> compactHorizLinearPx to compactHorizMaxOverPx
+                                    }
+                                    val rubberX = IslandGestureKinematics.applyRubberBand(
+                                        rawOffsetPx = rawDx,
+                                        linearLimitPx = linPx,
+                                        maxOvershootPx = overPx
+                                    )
+                                    isDraggingGesture.value = true
+                                    liveDragXPx.floatValue = rubberX
+
+                                    val canTriggerHaptic = liveState !is IslandUiState.Idle ||
+                                        orchestrator.canRestoreDismissedPayload()
+                                    if (canTriggerHaptic && hapticLatch.evaluate(abs(rawDx), dismissThresholdPx)) {
+                                        IslandHaptics.performDismissThresholdTick(currentHostView)
+                                    }
+                                }
+                            }
+
+                            longPressJob?.cancel()
+                            releasePressScale()
+
+                            if (abortedForChild) {
+                                snapBackDrag()
+                                continue
+                            }
+
+                            val vel = velocityTracker.calculateVelocity()
+                            val densityVal = density.density.coerceAtLeast(1f)
+                            val liveStateAtRelease = currentUiState
+
+                            if (lockedAxis == 2 && wasCleanUp) {
+                                val triggeredCollapse = liveStateAtRelease is IslandUiState.Expanded &&
+                                    IslandGestureKinematics.shouldTriggerCollapseUp(
+                                        rawDeltaYDp = rawDy / densityVal,
+                                        velocityYDpPerSec = vel.y / densityVal
+                                    )
+                                if (triggeredCollapse) {
+                                    liveVelocities[1] = IslandGestureKinematics.computeDragCollapseVelocityDpPerSec(
+                                        velocityYPxPerSec = vel.y,
+                                        density = densityVal
+                                    )
+                                    orchestrator.collapseToCompact()
+                                    settleDragFast(clearX = false, clearY = true)
+                                } else {
+                                    snapBackDrag(initialVelYPx = vel.y)
+                                }
+                            } else if (lockedAxis == 1 && wasCleanUp) {
+                                val triggeredHorizontal = IslandGestureKinematics.shouldTriggerHorizontalDismiss(
+                                    rawDeltaXDp = rawDx / densityVal,
+                                    velocityXDpPerSec = vel.x / densityVal
+                                )
+                                if (triggeredHorizontal && liveStateAtRelease is IslandUiState.Idle) {
+                                    if (orchestrator.canRestoreDismissedPayload()) {
+                                        if (hapticLatch.evaluate(dismissThresholdPx, dismissThresholdPx)) {
+                                            IslandHaptics.performDismissThresholdTick(currentHostView)
+                                        }
+                                        liveVelocities[0] = IslandGestureKinematics.computeDragDismissWidthVelocityDpPerSec(
+                                            velocityXPxPerSec = vel.x,
+                                            density = densityVal,
+                                            isRestore = true
+                                        )
+                                        orchestrator.restoreLastDismissedPayload()
+                                    }
+                                    settleDragFast(clearX = true, clearY = false)
+                                } else if (triggeredHorizontal && liveStateAtRelease !is IslandUiState.Idle && liveStateAtRelease !is IslandUiState.Hidden) {
+                                    if (hapticLatch.evaluate(dismissThresholdPx, dismissThresholdPx)) {
+                                        IslandHaptics.performDismissThresholdTick(currentHostView)
+                                    }
+                                    liveVelocities[0] = IslandGestureKinematics.computeDragDismissWidthVelocityDpPerSec(
+                                        velocityXPxPerSec = vel.x,
+                                        density = densityVal,
+                                        isRestore = false
+                                    )
+                                    if (liveStateAtRelease is IslandUiState.Split && hitRegion == 2) {
+                                        orchestrator.dismissPayload(liveStateAtRelease.secondary.id)
+                                    } else {
+                                        orchestrator.dismissActivePayload()
+                                    }
+                                    settleDragFast(clearX = true, clearY = false)
+                                } else {
+                                    snapBackDrag(initialVelXPx = vel.x)
+                                }
+                            } else if (lockedAxis != 0) {
+                                // Cancelled mid-drag
+                                snapBackDrag()
+                            } else if (!longPressTriggered && !downConsumedByChild && wasCleanUp) {
+                                // Clean tap (confirmed iOS mapping: Tap -> open source app)
+                                when (liveStateAtRelease) {
+                                    IslandUiState.Idle, IslandUiState.Hidden -> Unit
+                                    is IslandUiState.Compact -> {
+                                        val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
+                                            context = currentContext,
+                                            payload = liveStateAtRelease.payload
+                                        )
+                                        if (!opened) {
+                                            IslandServiceBridge.maybeShowOneTimeLongPressHint(currentContext)
+                                        }
+                                    }
+                                    is IslandUiState.Split -> {
+                                        val target = if (hitRegion == 2) {
+                                            liveStateAtRelease.secondary
+                                        } else {
+                                            liveStateAtRelease.primary
+                                        }
+                                        val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
+                                            context = currentContext,
+                                            payload = target
+                                        )
+                                        if (!opened) {
+                                            IslandServiceBridge.maybeShowOneTimeLongPressHint(currentContext)
+                                        }
+                                    }
+                                    is IslandUiState.Expanded -> {
+                                        val opened = IslandServiceBridge.dispatchOpenPayloadSourceApp(
+                                            context = currentContext,
+                                            payload = liveStateAtRelease.payload
+                                        )
+                                        if (!opened && liveStateAtRelease.payload is IslandPayload.TransientSystemAlert) {
+                                            orchestrator.collapseToCompact()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .graphicsLayer {
+                    val ps = pressScale.value
+                    val dx = if (isDraggingGesture.value) liveDragXPx.floatValue else dragOffsetXPx.value
+                    val dy = if (isDraggingGesture.value) liveDragYPx.floatValue else dragOffsetYPx.value
+                    if (ps == 1f && dx == 0f && dy == 0f) {
+                        scaleX = 1f
+                        scaleY = 1f
+                        translationX = 0f
+                        translationY = 0f
+                        return@graphicsLayer
+                    }
+                    val pivotX = if (size.width > 0f) {
+                        ((size.width * 0.5f + animOffsetXPx.value) / size.width).coerceIn(0f, 1f)
+                    } else {
+                        0.5f
+                    }
+                    transformOrigin = TransformOrigin(pivotX, 0f)
+                    scaleX = ps
+                    scaleY = ps
+                    translationX = dx
+                    translationY = dy
+                }
         ) {
             // LAYER 1: Single continuous #000000 squircle mass (alpha = 1f always; metaball Offscreen only in transition)
             Box(
@@ -1338,80 +1964,12 @@ fun DynamicIslandHost(
                 // Zero-measure content container: clips to squircle path strictly during morphs
                 // (skipped when settled to avoid extra stencil passes) and keeps Layer A/B at fixed
                 // intrinsic sizes so text never stretches or reflows during animation.
+                // Also hosts the unified Phase 4 gesture loop (tap, long-press, 1:1 rubber-band drag,
+                // velocity handoff, rising-edge crisp tick haptics, and >=48dp hit regions).
                 Box(
                     contentAlignment = Alignment.TopCenter,
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onTap = { tapOffset ->
-                                    val primaryWPx = (animWidthDp.value + horizontalReboundDp.value)
-                                        .dp.toPx().coerceIn(0f, size.width.toFloat())
-                                    val primaryHPx = animHeightDp.value.dp.toPx().coerceIn(0f, size.height.toFloat())
-                                    val offsetX = animOffsetXPx.value
-                                    val pillLeftX = if (showSplitLayer) {
-                                        val dropletPx = compactHeightDp.dp.toPx()
-                                        val gapPx = separationGapDp.value.dp.toPx()
-                                        val totalW = (primaryWPx + (gapPx + dropletPx).coerceAtLeast(0f))
-                                            .coerceAtMost(size.width.toFloat())
-                                        (((size.width - totalW) * 0.5f) + offsetX)
-                                            .coerceIn(0f, (size.width - primaryWPx).coerceAtLeast(0f))
-                                    } else {
-                                        (((size.width - primaryWPx) * 0.5f) + offsetX)
-                                            .coerceIn(0f, (size.width - primaryWPx).coerceAtLeast(0f))
-                                    }
-                                    val insidePrimary = tapOffset.x in pillLeftX..(pillLeftX + primaryWPx) &&
-                                        tapOffset.y in 0f..primaryHPx
-                                    if (!insidePrimary) return@detectTapGestures
-                                    when (val s = currentUiState) {
-                                        is IslandUiState.Compact -> {
-                                            val alert = s.payload as? IslandPayload.TransientSystemAlert
-                                            if (alert?.copyableText != null) {
-                                                IslandServiceBridge.copyOtpToClipboard(context, alert)
-                                            } else {
-                                                orchestrator.expandPayload(s.payload.id)
-                                            }
-                                        }
-                                        is IslandUiState.Split -> orchestrator.expandPayload(s.primary.id)
-                                        is IslandUiState.Expanded -> {
-                                            val alert = s.payload as? IslandPayload.TransientSystemAlert
-                                            if (alert?.copyableText != null) {
-                                                IslandServiceBridge.copyOtpToClipboard(context, alert)
-                                            } else {
-                                                orchestrator.collapseToCompact()
-                                            }
-                                        }
-                                        IslandUiState.Idle, IslandUiState.Hidden -> Unit
-                                    }
-                                },
-                                onLongPress = { tapOffset ->
-                                    val primaryWPx = (animWidthDp.value + horizontalReboundDp.value)
-                                        .dp.toPx().coerceIn(0f, size.width.toFloat())
-                                    val primaryHPx = animHeightDp.value.dp.toPx().coerceIn(0f, size.height.toFloat())
-                                    val offsetX = animOffsetXPx.value
-                                    val pillLeftX = if (showSplitLayer) {
-                                        val dropletPx = compactHeightDp.dp.toPx()
-                                        val gapPx = separationGapDp.value.dp.toPx()
-                                        val totalW = (primaryWPx + (gapPx + dropletPx).coerceAtLeast(0f))
-                                            .coerceAtMost(size.width.toFloat())
-                                        (((size.width - totalW) * 0.5f) + offsetX)
-                                            .coerceIn(0f, (size.width - primaryWPx).coerceAtLeast(0f))
-                                    } else {
-                                        (((size.width - primaryWPx) * 0.5f) + offsetX)
-                                            .coerceIn(0f, (size.width - primaryWPx).coerceAtLeast(0f))
-                                    }
-                                    val insidePrimary = tapOffset.x in pillLeftX..(pillLeftX + primaryWPx) &&
-                                        tapOffset.y in 0f..primaryHPx
-                                    if (!insidePrimary) return@detectTapGestures
-                                    when (val s = currentUiState) {
-                                        is IslandUiState.Compact -> orchestrator.expandPayload(s.payload.id)
-                                        is IslandUiState.Split -> orchestrator.swapSplitOrder()
-                                        is IslandUiState.Expanded -> orchestrator.collapseToCompact()
-                                        IslandUiState.Idle, IslandUiState.Hidden -> Unit
-                                    }
-                                }
-                            )
-                        }
                         .drawWithCache {
                             val clipShellPath = Path()
                             var lastCW = -1f
@@ -1683,7 +2241,8 @@ fun DynamicIslandHost(
                                 payload = expandedPayloadToRender,
                                 orchestrator = orchestrator,
                                 sharedOverlayActiveState = sharedOverlayActiveState,
-                                sharedAnchors = sharedAnchors
+                                sharedAnchors = sharedAnchors,
+                                companionPayload = (effectiveActiveState as? IslandUiState.Expanded)?.companionPayload
                             )
                         }
                     }
@@ -1806,11 +2365,16 @@ fun DynamicIslandHost(
                 // Split secondary droplet crisp icon layer (inside same root host; zero subtree swap)
                 if (showSplitLayer) {
                     val secondaryIconSize = (compactHeightDp.dp - 12.dp).coerceIn(18.dp, 26.dp)
+                    val secondaryTouchSizeDp = maxOf(compactHeightDp, IslandGestureKinematics.MIN_TOUCH_TARGET_DP)
+                    val secondaryDesc = remember(activeSplitToRender.secondary) {
+                        IslandAccessibilitySemantics.describePayload(activeSplitToRender.secondary)
+                    }
                     Box(
                         modifier = Modifier
                             .layout { measurable, constraints ->
                                 val dPx = compactHeightDp.dp.roundToPx()
-                                val placeable = measurable.measure(Constraints.fixed(dPx, dPx))
+                                val touchPx = secondaryTouchSizeDp.dp.roundToPx()
+                                val placeable = measurable.measure(Constraints.fixed(touchPx, touchPx))
                                 val primaryPx = (animWidthDp.value + horizontalReboundDp.value)
                                     .dp.roundToPx().coerceIn(0, constraints.maxWidth)
                                 val gapPx = separationGapDp.value.dp.toPx()
@@ -1822,8 +2386,11 @@ fun DynamicIslandHost(
                                 val dropletLeftX = (pillLeftX + primaryPx + gapPx)
                                     .roundToInt()
                                     .coerceIn(0, (constraints.maxWidth - dPx).coerceAtLeast(0))
+                                val touchLeftX = (dropletLeftX - (touchPx - dPx) / 2)
+                                    .coerceIn(0, (constraints.maxWidth - touchPx).coerceAtLeast(0))
+                                val touchTopY = -((touchPx - dPx) / 2)
                                 layout(constraints.maxWidth, constraints.maxHeight) {
-                                    placeable.placeRelative(dropletLeftX, 0)
+                                    placeable.placeRelative(touchLeftX, touchTopY)
                                 }
                             }
                             .graphicsLayer {
@@ -1833,16 +2400,37 @@ fun DynamicIslandHost(
                                 scaleY = scale
                                 alpha = IslandTransitionKinematics.computeDropletContentAlpha(gapDp)
                             }
-                            .pointerInput(activeSplitToRender.secondary.id) {
-                                detectTapGestures(
-                                    onTap = {
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = secondaryDesc
+                                customActions = listOf(
+                                    CustomAccessibilityAction("Uygulamayı aç") {
                                         if (isSplitCurrentlyActive) {
-                                            orchestrator.expandPayload(activeSplitToRender.secondary.id)
+                                            IslandServiceBridge.dispatchOpenPayloadSourceApp(
+                                                context,
+                                                activeSplitToRender.secondary
+                                            )
+                                        } else {
+                                            false
                                         }
                                     },
-                                    onLongPress = {
+                                    CustomAccessibilityAction("Genişlet") {
                                         if (isSplitCurrentlyActive) {
-                                            orchestrator.swapSplitOrder()
+                                            IslandHaptics.performExpandThresholdTick(hostView)
+                                            IslandServiceBridge.markLongPressHintSeen(context)
+                                            orchestrator.expandPayload(activeSplitToRender.secondary.id)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                    CustomAccessibilityAction("Gizle") {
+                                        if (isSplitCurrentlyActive) {
+                                            orchestrator.dismissPayload(activeSplitToRender.secondary.id)
+                                            IslandHaptics.performDismissThresholdTick(hostView)
+                                            true
+                                        } else {
+                                            false
                                         }
                                     }
                                 )

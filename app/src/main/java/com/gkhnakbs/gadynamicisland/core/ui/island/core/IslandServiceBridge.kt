@@ -13,12 +13,14 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
+import android.provider.AlarmClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import android.view.View
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.TorchStrengthController
+import com.gkhnakbs.gadynamicisland.core.ui.island.ui.IslandDiagnostics
 import com.gkhnakbs.gadynamicisland.core.ui.island.hardware.TorchTelemetryState
 import com.gkhnakbs.gadynamicisland.core.ui.island.media.MediaTimelineAnchor
 import com.gkhnakbs.gadynamicisland.core.ui.island.notification.CallArbiterDecision
@@ -125,16 +127,130 @@ object IslandServiceBridge {
     private val _showIdlePillFlow = MutableStateFlow(true)
     val showIdlePillFlow: StateFlow<Boolean> = _showIdlePillFlow.asStateFlow()
 
+    private val _hasSeenLongPressHintFlow = MutableStateFlow(true)
+    val hasSeenLongPressHintFlow: StateFlow<Boolean> = _hasSeenLongPressHintFlow.asStateFlow()
+
     fun initPreferences(context: Context) {
         val enabled = IslandPreferences.isIdlePillEnabled(context)
         _showIdlePillFlow.value = enabled
         orchestrator.setIdlePillEnabled(enabled)
+        _hasSeenLongPressHintFlow.value = IslandPreferences.hasSeenLongPressExpandHint(context)
     }
 
     fun setShowIdlePill(context: Context, enabled: Boolean) {
         IslandPreferences.setIdlePillEnabled(context, enabled)
         _showIdlePillFlow.value = enabled
         orchestrator.setIdlePillEnabled(enabled)
+    }
+
+    fun markLongPressHintSeen(context: Context) {
+        if (!_hasSeenLongPressHintFlow.value) {
+            _hasSeenLongPressHintFlow.value = true
+        }
+        IslandPreferences.setLongPressExpandHintShown(context, true)
+    }
+
+    fun resetLongPressHintForDebug(context: Context) {
+        IslandPreferences.setLongPressExpandHintShown(context, false)
+        _hasSeenLongPressHintFlow.value = false
+    }
+
+    fun maybeShowOneTimeLongPressHint(context: Context) {
+        if (IslandDiagnostics.isEnabled) return
+        if (IslandPreferences.hasSeenLongPressExpandHint(context)) return
+        markLongPressHintSeen(context)
+        orchestrator.postTransientAlert(
+            IslandPayload.TransientSystemAlert(
+                id = "hint_long_press_expand",
+                title = "Dinamik Ada",
+                subtitle = "Genişletmek için basılı tutun",
+                badgeText = "Basılı tut",
+                durationMillis = 2800L
+            )
+        )
+    }
+
+    private fun tryLaunchPackage(context: Context, packageName: String?): Boolean {
+        val pkg = packageName?.trim().orEmpty()
+        if (pkg.isEmpty()) return false
+        val launchIntent = runCatching {
+            context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        }.getOrNull() ?: return false
+        return runCatching {
+            context.startActivity(launchIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun dispatchOpenPayloadSourceApp(context: Context, payload: IslandPayload): Boolean {
+        val appContext = context.applicationContext ?: context
+        return when (payload) {
+            is IslandPayload.Media -> {
+                val activeHandler = mediaActionsRef?.get()
+                if (activeHandler != null) {
+                    orchestrator.collapseToCompact()
+                    activeHandler.openSourceApp()
+                    true
+                } else {
+                    val launched = tryLaunchPackage(appContext, payload.packageName)
+                    if (launched) orchestrator.collapseToCompact()
+                    launched
+                }
+            }
+            is IslandPayload.Navigation -> {
+                if (payload.contentIntent != null) {
+                    dispatchOpenNavigationApp(appContext, payload)
+                    true
+                } else {
+                    false
+                }
+            }
+            is IslandPayload.IncomingCall -> {
+                if (!orchestrator.isDemoPayloadId(payload.id)) {
+                    dispatchOpenCallApp(appContext, payload)
+                    true
+                } else {
+                    false
+                }
+            }
+            is IslandPayload.Timer -> {
+                val opened = sendPendingIntentAllowingBackgroundLaunch(appContext, payload.contentIntent) ||
+                    tryLaunchPackage(appContext, payload.packageName) ||
+                    (!orchestrator.isDemoPayloadId(payload.id) && runCatching {
+                        val timerIntent = Intent(AlarmClock.ACTION_SHOW_TIMERS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        appContext.startActivity(timerIntent)
+                        true
+                    }.getOrDefault(false))
+                if (opened) orchestrator.collapseToCompact()
+                opened
+            }
+            is IslandPayload.Delivery -> {
+                val opened = sendPendingIntentAllowingBackgroundLaunch(appContext, payload.contentIntent) ||
+                    tryLaunchPackage(appContext, payload.packageName)
+                if (opened) orchestrator.collapseToCompact()
+                opened
+            }
+            is IslandPayload.TransientSystemAlert -> {
+                if (!payload.copyableText.isNullOrBlank()) {
+                    copyOtpToClipboard(appContext, payload)
+                    true
+                } else {
+                    val opened = sendPendingIntentAllowingBackgroundLaunch(appContext, payload.contentIntent) ||
+                        tryLaunchPackage(appContext, payload.packageName)
+                    if (opened) orchestrator.collapseToCompact()
+                    opened
+                }
+            }
+            is IslandPayload.NotchShelf -> {
+                val launched = tryLaunchPackage(appContext, appContext.packageName)
+                if (launched) orchestrator.collapseToCompact()
+                launched
+            }
+        }
     }
 
     @Volatile

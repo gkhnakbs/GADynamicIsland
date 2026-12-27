@@ -88,7 +88,9 @@ sealed interface IslandPayload {
         val batteryPercent: Int? = null,
         override val priority: IslandPriority = IslandPriority.TRANSIENT_ALERT,
         override val accentColor: Color = ObsidianColors.AccentEmerald,
-        override val autoExpandOnArrival: Boolean = false
+        override val autoExpandOnArrival: Boolean = false,
+        val contentIntent: PendingIntent? = null,
+        val packageName: String = ""
     ) : IslandPayload {
         companion object {
             const val CHARGING_ALERT_ID_PREFIX = "hw_charge_"
@@ -119,7 +121,9 @@ sealed interface IslandPayload {
         val isPaused: Boolean = false,
         override val priority: IslandPriority = IslandPriority.TIMER_CHRONO,
         override val accentColor: Color = ObsidianColors.AccentAmber,
-        override val autoExpandOnArrival: Boolean = false
+        override val autoExpandOnArrival: Boolean = false,
+        val contentIntent: PendingIntent? = null,
+        val packageName: String = ""
     ) : IslandPayload
 
     @Immutable
@@ -133,7 +137,9 @@ sealed interface IslandPayload {
         val trackerIcon: ImageBitmap? = null,
         override val priority: IslandPriority = IslandPriority.LIVE_DELIVERY,
         override val accentColor: Color = ObsidianColors.AccentCyan,
-        override val autoExpandOnArrival: Boolean = false
+        override val autoExpandOnArrival: Boolean = false,
+        val contentIntent: PendingIntent? = null,
+        val packageName: String = ""
     ) : IslandPayload
 
     @Immutable
@@ -203,7 +209,8 @@ sealed interface IslandUiState {
     data class Expanded(
         val payload: IslandPayload,
         val requiresKeyboardFocus: Boolean = false,
-        override val windowProfile: WindowBoundsProfile = WindowBoundsProfile.EXPANDED_CARD
+        override val windowProfile: WindowBoundsProfile = WindowBoundsProfile.EXPANDED_CARD,
+        val companionPayload: IslandPayload? = null
     ) : IslandUiState
 }
 
@@ -230,6 +237,7 @@ class IslandEventOrchestrator(
         val requiresKeyboardFocus: Boolean = false,
         val isSplitSwapped: Boolean = false,
         val dismissedIds: Set<String> = emptySet(),
+        val dismissedOrder: List<String> = emptyList(),
         val boundsHoldTick: Long = 0L,
         val forceHiddenBySystem: Boolean = false, // Yatay ekran (Landscape)
         val forceHiddenByFullscreen: Boolean = false, // Tam ekran video / immersive mod
@@ -242,6 +250,8 @@ class IslandEventOrchestrator(
         if (initialShowIdlePill) WindowBoundsProfile.IDLE_PILL else WindowBoundsProfile.ZERO_HIDDEN
     )
     val windowBoundsProfile: StateFlow<WindowBoundsProfile> = _windowBoundsProfile
+    private val _canRestoreDismissed = MutableStateFlow(false)
+    val canRestoreDismissed: StateFlow<Boolean> = _canRestoreDismissed
 
     private var transientJob: Job? = null
     private var watchdogJob: Job? = null
@@ -324,6 +334,13 @@ class IslandEventOrchestrator(
         val shelf = values[6] as IslandPayload.NotchShelf?
         val ctrl = values[7] as ControlState
 
+        val activeList = listOfNotNull(nav, timer, delivery, media, shelf)
+            .filter { it.id !in ctrl.dismissedIds }
+            .sortedByDescending { it.priority.weight }
+
+        val liveIds = listOfNotNull(call?.id, transient?.id, nav?.id, timer?.id, delivery?.id, media?.id, shelf?.id).toSet()
+        _canRestoreDismissed.value = ctrl.dismissedOrder.any { it in liveIds }
+
         if (ctrl.forceHiddenBySystem || ctrl.forceHiddenByFullscreen) {
             shrinkBoundsDelayJob?.cancel()
             heldProfileFloor = null
@@ -337,10 +354,12 @@ class IslandEventOrchestrator(
             val minimized = ctrl.expandedId == "MIN_${call.id}"
             return@combine if (!minimized && (call.autoExpandOnArrival || ctrl.expandedId == call.id)) {
                 val bounds = resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CALL_PILL)
+                val companion = if (call.isOngoing) activeList.firstOrNull { it.id != call.id } else null
                 IslandUiState.Expanded(
                     payload = call,
                     requiresKeyboardFocus = ctrl.requiresKeyboardFocus,
-                    windowProfile = bounds
+                    windowProfile = bounds,
+                    companionPayload = companion
                 )
             } else {
                 val bounds = resolveEffectiveBounds(compactBoundsProfileFor(call))
@@ -362,7 +381,8 @@ class IslandEventOrchestrator(
                 IslandUiState.Expanded(
                     payload = transient,
                     requiresKeyboardFocus = ctrl.requiresKeyboardFocus,
-                    windowProfile = bounds
+                    windowProfile = bounds,
+                    companionPayload = activeList.firstOrNull { it.id != transient.id }
                 )
             } else {
                 val bounds = resolveEffectiveBounds(compactBoundsProfileFor(transient))
@@ -375,11 +395,6 @@ class IslandEventOrchestrator(
             resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
             return@combine IslandUiState.Expanded(shelf, requiresKeyboardFocus = false)
         }
-
-        // 4. Aktif Görevlerin Öncelik Sıralaması
-        val activeList = listOfNotNull(nav, timer, delivery, media, shelf)
-            .filter { it.id !in ctrl.dismissedIds }
-            .sortedByDescending { it.priority.weight }
 
         if (activeList.isEmpty()) {
             return@combine if (ctrl.showIdlePill) {
@@ -395,9 +410,15 @@ class IslandEventOrchestrator(
         if (ctrl.expandedId != null) {
             activeList.find { it.id == ctrl.expandedId }?.let { target ->
                 resolveEffectiveBounds(WindowBoundsProfile.EXPANDED_CARD)
+                val companion = if (activeList.size >= 2) {
+                    activeList.firstOrNull { it.id != target.id }
+                } else {
+                    null
+                }
                 return@combine IslandUiState.Expanded(
                     payload = target,
-                    requiresKeyboardFocus = ctrl.requiresKeyboardFocus
+                    requiresKeyboardFocus = ctrl.requiresKeyboardFocus,
+                    companionPayload = companion
                 )
             }
         }
@@ -428,9 +449,13 @@ class IslandEventOrchestrator(
             controlState.update { state ->
                 val shouldClearExpanded = prev != null &&
                     (state.expandedId == prev.id || state.expandedId == "MIN_${prev.id}")
+                val nextDismissedIds = if (prev != null) state.dismissedIds - prev.id else state.dismissedIds
+                val nextDismissedOrder = if (prev != null) state.dismissedOrder - prev.id else state.dismissedOrder
                 state.copy(
                     expandedId = if (shouldClearExpanded) null else state.expandedId,
-                    requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus
+                    requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
+                    dismissedIds = nextDismissedIds,
+                    dismissedOrder = nextDismissedOrder
                 )
             }
         } else {
@@ -459,7 +484,8 @@ class IslandEventOrchestrator(
                 controlState.update { state ->
                     state.copy(
                         expandedId = if (state.expandedId == "MIN_${call.id}") null else state.expandedId,
-                        dismissedIds = state.dismissedIds - call.id
+                        dismissedIds = state.dismissedIds - call.id,
+                        dismissedOrder = state.dismissedOrder - call.id
                     )
                 }
             }
@@ -497,29 +523,60 @@ class IslandEventOrchestrator(
                 state.copy(
                     expandedId = if (shouldClearExpanded) null else state.expandedId,
                     requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
-                    dismissedIds = state.dismissedIds - prev.id
+                    dismissedIds = state.dismissedIds - prev.id,
+                    dismissedOrder = state.dismissedOrder - prev.id
                 )
             }
         }
     }
 
     fun updateTimer(timer: IslandPayload.Timer?) {
+        val prev = timerFlow.value
         timerFlow.value = timer
+        if (timer == null && prev != null) {
+            pruneRemovedPayloadId(prev.id)
+        }
     }
 
     fun updateDelivery(delivery: IslandPayload.Delivery?) {
+        val prev = deliveryFlow.value
         deliveryFlow.value = delivery
+        if (delivery == null && prev != null) {
+            pruneRemovedPayloadId(prev.id)
+        }
     }
 
     fun updateMedia(media: IslandPayload.Media?) {
+        val prev = mediaFlow.value
         mediaFlow.value = media
+        if (media == null && prev != null) {
+            pruneRemovedPayloadId(prev.id)
+        }
     }
 
     val currentMedia: IslandPayload.Media?
         get() = mediaFlow.value
 
     fun updateShelf(shelf: IslandPayload.NotchShelf?) {
+        val prev = shelfFlow.value
         shelfFlow.value = shelf
+        if (shelf == null && prev != null) {
+            pruneRemovedPayloadId(prev.id)
+        }
+    }
+
+    private fun pruneRemovedPayloadId(id: String) {
+        controlState.update { state ->
+            val shouldClearExpanded = state.expandedId == id || state.expandedId == "MIN_$id"
+            val hadDismissed = id in state.dismissedIds || id in state.dismissedOrder
+            if (!shouldClearExpanded && !hadDismissed) return@update state
+            state.copy(
+                expandedId = if (shouldClearExpanded) null else state.expandedId,
+                requiresKeyboardFocus = if (shouldClearExpanded) false else state.requiresKeyboardFocus,
+                dismissedIds = state.dismissedIds - id,
+                dismissedOrder = state.dismissedOrder - id
+            )
+        }
     }
 
     fun postTransientAlert(alert: IslandPayload.TransientSystemAlert) {
@@ -700,10 +757,105 @@ class IslandEventOrchestrator(
         controlState.update {
             it.copy(
                 dismissedIds = it.dismissedIds + id,
+                dismissedOrder = (it.dismissedOrder - id) + id,
                 expandedId = if (it.expandedId == id || it.expandedId == "MIN_$id") null else it.expandedId,
                 requiresKeyboardFocus = false
             )
         }
+    }
+
+    private fun livePayloadIds(): Set<String> {
+        return buildSet {
+            callFlow.value?.id?.let(::add)
+            transientFlow.value?.id?.let(::add)
+            navigationFlow.value?.id?.let(::add)
+            timerFlow.value?.id?.let(::add)
+            deliveryFlow.value?.id?.let(::add)
+            mediaFlow.value?.id?.let(::add)
+            shelfFlow.value?.id?.let(::add)
+        }
+    }
+
+    fun canRestoreDismissedPayload(): Boolean {
+        val live = livePayloadIds()
+        return controlState.value.dismissedOrder.any { it in live }
+    }
+
+    fun dismissActivePayload(): Boolean {
+        return when (val current = uiState.value) {
+            is IslandUiState.Expanded -> {
+                val activeTransient = transientFlow.value
+                if (activeTransient != null && current.payload.id == activeTransient.id) {
+                    clearTransientAlertIf { it.id == activeTransient.id }
+                } else {
+                    dismissPayload(current.payload.id)
+                }
+                true
+            }
+            is IslandUiState.Compact -> {
+                val activeTransient = transientFlow.value
+                if (current.isTransient && activeTransient != null && current.payload.id == activeTransient.id) {
+                    clearTransientAlertIf { it.id == activeTransient.id }
+                } else {
+                    dismissPayload(current.payload.id)
+                }
+                true
+            }
+            is IslandUiState.Split -> {
+                dismissPayload(current.primary.id)
+                true
+            }
+            IslandUiState.Idle, IslandUiState.Hidden -> false
+        }
+    }
+
+    fun restoreLastDismissedPayload(): Boolean {
+        val live = livePayloadIds()
+        val currentOrder = controlState.value.dismissedOrder
+        val restoreId = currentOrder.lastOrNull { it in live } ?: run {
+            if (currentOrder.isNotEmpty()) {
+                controlState.update { state ->
+                    state.copy(
+                        dismissedIds = state.dismissedIds.filterTo(mutableSetOf()) { it in live },
+                        dismissedOrder = emptyList()
+                    )
+                }
+            }
+            return false
+        }
+        controlState.update { state ->
+            val prunedOrder = state.dismissedOrder.filter { it in live && it != restoreId }
+            val prunedIds = state.dismissedIds.filterTo(mutableSetOf()) { it in live && it != restoreId }
+            state.copy(
+                dismissedIds = prunedIds,
+                dismissedOrder = prunedOrder
+            )
+        }
+        return true
+    }
+
+    fun switchToCompanionAndSwapOrder(): Boolean {
+        val current = uiState.value as? IslandUiState.Expanded ?: return false
+        val companion = current.companionPayload ?: return false
+        val regularActiveIds = listOfNotNull(
+            navigationFlow.value?.id,
+            timerFlow.value?.id,
+            deliveryFlow.value?.id,
+            mediaFlow.value?.id,
+            shelfFlow.value?.id
+        ).filter { it !in controlState.value.dismissedIds }
+        val shouldSwap = current.payload.id in regularActiveIds && companion.id in regularActiveIds
+        shrinkBoundsDelayJob?.cancel()
+        heldProfileFloor = null
+        controlState.update { state ->
+            state.copy(
+                expandedId = companion.id,
+                requiresKeyboardFocus = false,
+                isSplitSwapped = if (shouldSwap) !state.isSplitSwapped else state.isSplitSwapped
+            )
+        }
+        restartWatchdog()
+        return true
     }
 
     internal fun isDemoPayloadId(id: String): Boolean {

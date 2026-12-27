@@ -72,7 +72,8 @@ enum class ObsidianSymbol {
     SPEED,
     VOLUME_UP,
     VOLUME_OFF,
-    VIBRATION
+    VIBRATION,
+    SWAP_HORIZ
 }
 
 /**
@@ -875,6 +876,56 @@ private fun DrawScope.drawCachedSymbol(
                 start = Offset(23.0f * sx, 9.6f * sy),
                 end = Offset(23.0f * sx, 14.4f * sy),
                 strokeWidth = vibStrokePx,
+                cap = StrokeCap.Round
+            )
+        }
+
+        ObsidianSymbol.SWAP_HORIZ -> {
+            val sx = w / 24f
+            val sy = h / 24f
+            val arrowStrokePx = (strokePx * 0.90f).coerceAtLeast(1.4f)
+            // Top right-pointing arrow
+            drawLine(
+                color = tint,
+                start = Offset(5f * sx, 8.5f * sy),
+                end = Offset(19f * sx, 8.5f * sy),
+                strokeWidth = arrowStrokePx,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = tint,
+                start = Offset(15.2f * sx, 4.8f * sy),
+                end = Offset(19f * sx, 8.5f * sy),
+                strokeWidth = arrowStrokePx,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = tint,
+                start = Offset(15.2f * sx, 12.2f * sy),
+                end = Offset(19f * sx, 8.5f * sy),
+                strokeWidth = arrowStrokePx,
+                cap = StrokeCap.Round
+            )
+            // Bottom left-pointing arrow
+            drawLine(
+                color = tint,
+                start = Offset(19f * sx, 15.5f * sy),
+                end = Offset(5f * sx, 15.5f * sy),
+                strokeWidth = arrowStrokePx,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = tint,
+                start = Offset(8.8f * sx, 11.8f * sy),
+                end = Offset(5f * sx, 15.5f * sy),
+                strokeWidth = arrowStrokePx,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = tint,
+                start = Offset(8.8f * sx, 19.2f * sy),
+                end = Offset(5f * sx, 15.5f * sy),
+                strokeWidth = arrowStrokePx,
                 cap = StrokeCap.Round
             )
         }

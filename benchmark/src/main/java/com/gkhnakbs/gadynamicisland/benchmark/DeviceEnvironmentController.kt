@@ -22,6 +22,7 @@ object DeviceEnvironmentController {
     private data class SavedSettings(
         val accessibilityEnabled: String,
         val enabledAccessibilityServices: String,
+        val enabledNotificationListeners: String,
         val peakRefreshRate: String,
         val minRefreshRate: String,
         val refreshRateMode: String,
@@ -38,6 +39,7 @@ object DeviceEnvironmentController {
             saved = SavedSettings(
                 accessibilityEnabled = readSetting(device, "secure", "accessibility_enabled"),
                 enabledAccessibilityServices = readSetting(device, "secure", "enabled_accessibility_services"),
+                enabledNotificationListeners = readSetting(device, "secure", "enabled_notification_listeners"),
                 peakRefreshRate = readSetting(device, "system", "peak_refresh_rate"),
                 minRefreshRate = readSetting(device, "system", "min_refresh_rate"),
                 refreshRateMode = readSetting(device, "secure", "refresh_rate_mode"),
@@ -50,7 +52,7 @@ object DeviceEnvironmentController {
         }
 
         // Control screen wake state, animation scales, and 120 Hz refresh rate target
-        device.executeShellCommand("svc power stayon usb")
+        device.executeShellCommand("svc power stayon true")
         device.executeShellCommand("input keyevent KEYCODE_WAKEUP")
         device.executeShellCommand("wm dismiss-keyguard")
         device.executeShellCommand("settings put global animator_duration_scale 1.0")
@@ -59,8 +61,21 @@ object DeviceEnvironmentController {
         device.executeShellCommand("settings put secure refresh_rate_mode 1")
         device.executeShellCommand("settings put system peak_refresh_rate 120.0")
         device.executeShellCommand("settings put system min_refresh_rate 120.0")
+        excludeTargetNotificationListener(device)
 
         verifyDeviceHealthAndDisplay(device)
+    }
+
+    private fun excludeTargetNotificationListener(device: UiDevice) {
+        val current = readSetting(device, "secure", "enabled_notification_listeners")
+        if (current.isBlank() || current == "null" || !current.contains(TARGET_PACKAGE)) return
+        val filtered = current.split(":")
+            .filter { it.isNotBlank() && !it.startsWith("$TARGET_PACKAGE/") }
+        if (filtered.isEmpty()) {
+            device.executeShellCommand("settings delete secure enabled_notification_listeners")
+        } else {
+            device.executeShellCommand("settings put secure enabled_notification_listeners ${filtered.joinToString(":")}")
+        }
     }
 
     fun verifyDeviceHealthAndDisplay(device: UiDevice) {
@@ -124,6 +139,7 @@ object DeviceEnvironmentController {
     }
 
     fun ensureServiceBoundAndActivityForeground(device: UiDevice, timeoutMs: Long = 10_000L) {
+        excludeTargetNotificationListener(device)
         enableAccessibilityService(device)
         val launchOutput = device.executeShellCommand("am start -W -n $BENCH_ACTIVITY_COMPONENT")
         check(!launchOutput.contains("Error:") && !launchOutput.contains("Exception")) {
@@ -156,6 +172,7 @@ object DeviceEnvironmentController {
         try {
             restoreSetting(device, "secure", "enabled_accessibility_services", s.enabledAccessibilityServices)
             restoreSetting(device, "secure", "accessibility_enabled", s.accessibilityEnabled)
+            restoreSetting(device, "secure", "enabled_notification_listeners", s.enabledNotificationListeners)
             restoreSetting(device, "system", "peak_refresh_rate", s.peakRefreshRate)
             restoreSetting(device, "system", "min_refresh_rate", s.minRefreshRate)
             restoreSetting(device, "secure", "refresh_rate_mode", s.refreshRateMode)
@@ -163,7 +180,6 @@ object DeviceEnvironmentController {
             restoreSetting(device, "global", "window_animation_scale", s.windowAnimationScale)
             restoreSetting(device, "global", "transition_animation_scale", s.transitionAnimationScale)
             restoreSetting(device, "global", "stay_on_while_plugged_in", s.stayOnWhilePluggedIn)
-            device.executeShellCommand("svc power stayon false")
             Log.i(TAG, "Restored original device settings.")
         } finally {
             saved = null

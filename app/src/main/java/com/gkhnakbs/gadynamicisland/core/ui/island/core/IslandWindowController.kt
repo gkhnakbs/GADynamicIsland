@@ -97,9 +97,64 @@ class IslandWindowController(
         private const val EXPANDED_HORIZONTAL_MARGIN_DP = 11f
         private const val EXPANDED_CALL_HORIZONTAL_MARGIN_DP = 10f
         private const val EXPANDED_CALL_WINDOW_WIDTH_BUFFER_DP = 20f
+        private const val EXPANDED_WINDOW_WIDTH_BUFFER_DP = 20f
         private const val EXPANDED_BASE_WINDOW_HEIGHT_DP = 176
         private const val EXPANDED_CALL_WINDOW_BUFFER_DP = 14f
         private const val EXPANDED_CHARGE_WINDOW_BUFFER_DP = 14f
+        internal const val MIN_INTERACTIVE_HEIGHT_DP = 48f
+        internal const val IDLE_WINDOW_WIDTH_BUFFER_DP = 24f
+        internal const val COMPACT_WINDOW_WIDTH_BUFFER_DP = 32f
+        internal const val WIDE_COMPACT_WINDOW_WIDTH_BUFFER_DP = 28f
+        internal const val SPLIT_WINDOW_WIDTH_BUFFER_DP = 28f
+
+        internal fun computeWindowSizePx(
+            profile: WindowBoundsProfile,
+            geom: CutoutGeometry,
+            density: Float,
+            screenWidthPx: Int
+        ): Pair<Int, Int> {
+            val minTouchHPx = (MIN_INTERACTIVE_HEIGHT_DP * density).roundToInt()
+            val maxW = if (screenWidthPx > 0) screenWidthPx else Int.MAX_VALUE
+            return when (profile) {
+                WindowBoundsProfile.ZERO_HIDDEN -> 0 to 0
+                WindowBoundsProfile.IDLE_PILL -> {
+                    ((geom.idleWidthDp + IDLE_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt() to
+                        maxOf(geom.heightPx, minTouchHPx)
+                }
+                WindowBoundsProfile.COMPACT_PILL -> {
+                    ((geom.compactWidthDp + COMPACT_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt() to
+                        maxOf(geom.heightPx, minTouchHPx)
+                }
+                WindowBoundsProfile.COMPACT_WIDE_PILL -> {
+                    ((geom.wideCompactWidthDp + WIDE_COMPACT_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt() to
+                        maxOf(geom.heightPx, minTouchHPx)
+                }
+                WindowBoundsProfile.SPLIT_METABALL -> {
+                    ((geom.splitWidthDp + SPLIT_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt() to
+                        maxOf(geom.heightPx, minTouchHPx)
+                }
+                WindowBoundsProfile.EXPANDED_CALL_PILL -> {
+                    val w = ((geom.expandedCallWidthDp + EXPANDED_CALL_WINDOW_WIDTH_BUFFER_DP) * density)
+                        .roundToInt().coerceAtMost(maxW)
+                    val h = ((ObsidianMetrics.computeExpandedCallTotalHeightDp(geom.compactHeightDp) +
+                        EXPANDED_CALL_WINDOW_BUFFER_DP) * density).roundToInt()
+                    w to h
+                }
+                WindowBoundsProfile.EXPANDED_CHARGE_CARD -> {
+                    val w = ((geom.expandedWidthDp + EXPANDED_WINDOW_WIDTH_BUFFER_DP) * density)
+                        .roundToInt().coerceAtMost(maxW)
+                    val h = ((ObsidianMetrics.computeExpandedChargeTotalHeightDp(geom.compactHeightDp) +
+                        EXPANDED_CHARGE_WINDOW_BUFFER_DP) * density).roundToInt()
+                    w to h
+                }
+                WindowBoundsProfile.EXPANDED_CARD -> {
+                    val w = ((geom.expandedWidthDp + EXPANDED_WINDOW_WIDTH_BUFFER_DP) * density)
+                        .roundToInt().coerceAtMost(maxW)
+                    val h = ((EXPANDED_BASE_WINDOW_HEIGHT_DP + geom.statusBarClearanceDp) * density).roundToInt()
+                    w to h
+                }
+            }
+        }
 
         /**
          * Zero-jump windowing: keeps WindowManager layoutParams.x fixed at center (0 + userOffset)
@@ -526,96 +581,20 @@ class IslandWindowController(
 
         val activeProfile = currentProfile
         if (geometryChanged && isViewAttached && rootView != null && activeProfile != null && activeProfile != WindowBoundsProfile.ZERO_HIDDEN) {
-            when (activeProfile) {
-                WindowBoundsProfile.IDLE_PILL -> {
-                    updateDimensionsAndFlags(
-                        composeView = rootView,
-                        widthPx = (newGeometry.idleWidthDp * density).roundToInt(),
-                        heightPx = newGeometry.heightPx,
-                        watchOutsideTouch = false,
-                        focusable = false,
-                        untouchable = currentUntouchable,
-                        centerOnScreen = false
-                    )
-                }
-                WindowBoundsProfile.COMPACT_PILL -> {
-                    updateDimensionsAndFlags(
-                        composeView = rootView,
-                        widthPx = (newGeometry.compactWidthDp * density).roundToInt(),
-                        heightPx = newGeometry.heightPx,
-                        watchOutsideTouch = false,
-                        focusable = false,
-                        untouchable = currentUntouchable,
-                        centerOnScreen = false
-                    )
-                }
-                WindowBoundsProfile.COMPACT_WIDE_PILL -> {
-                    updateDimensionsAndFlags(
-                        composeView = rootView,
-                        widthPx = (newGeometry.wideCompactWidthDp * density).roundToInt(),
-                        heightPx = newGeometry.heightPx,
-                        watchOutsideTouch = false,
-                        focusable = false,
-                        untouchable = currentUntouchable,
-                        centerOnScreen = false
-                    )
-                }
-                WindowBoundsProfile.SPLIT_METABALL -> {
-                    updateDimensionsAndFlags(
-                        composeView = rootView,
-                        widthPx = (newGeometry.splitWidthDp * density).roundToInt(),
-                        heightPx = newGeometry.heightPx,
-                        watchOutsideTouch = false,
-                        focusable = false,
-                        untouchable = currentUntouchable,
-                        centerOnScreen = false
-                    )
-                }
-                WindowBoundsProfile.EXPANDED_CALL_PILL -> {
-                    val callExpandedWidthPx = ((newGeometry.expandedCallWidthDp +
-                        EXPANDED_CALL_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt()
-                    val callExpandedHeightPx = ((ObsidianMetrics.computeExpandedCallTotalHeightDp(
-                        newGeometry.compactHeightDp
-                    ) + EXPANDED_CALL_WINDOW_BUFFER_DP) * density).roundToInt()
-                    updateDimensionsAndFlags(
-                        composeView = rootView,
-                        widthPx = callExpandedWidthPx,
-                        heightPx = callExpandedHeightPx,
-                        watchOutsideTouch = true,
-                        focusable = currentFocusable,
-                        untouchable = currentUntouchable,
-                        centerOnScreen = true
-                    )
-                }
-                WindowBoundsProfile.EXPANDED_CHARGE_CARD -> {
-                    val chargeExpandedHeightPx = ((ObsidianMetrics.computeExpandedChargeTotalHeightDp(
-                        newGeometry.compactHeightDp
-                    ) + EXPANDED_CHARGE_WINDOW_BUFFER_DP) * density).roundToInt()
-                    updateDimensionsAndFlags(
-                        composeView = rootView,
-                        widthPx = (newGeometry.expandedWidthDp * density).roundToInt(),
-                        heightPx = chargeExpandedHeightPx,
-                        watchOutsideTouch = true,
-                        focusable = currentFocusable,
-                        untouchable = currentUntouchable,
-                        centerOnScreen = true
-                    )
-                }
-                WindowBoundsProfile.EXPANDED_CARD -> {
-                    val dynamicExpandedHeightPx =
-                        ((EXPANDED_BASE_WINDOW_HEIGHT_DP + newGeometry.statusBarClearanceDp) * density).roundToInt()
-                    updateDimensionsAndFlags(
-                        composeView = rootView,
-                        widthPx = (newGeometry.expandedWidthDp * density).roundToInt(),
-                        heightPx = dynamicExpandedHeightPx,
-                        watchOutsideTouch = true,
-                        focusable = currentFocusable,
-                        untouchable = currentUntouchable,
-                        centerOnScreen = true
-                    )
-                }
-                WindowBoundsProfile.ZERO_HIDDEN -> Unit
-            }
+            val screenWidthPx = context.resources.displayMetrics.widthPixels
+            val (targetW, targetH) = computeWindowSizePx(activeProfile, newGeometry, density, screenWidthPx)
+            val isExpandedProfile = activeProfile == WindowBoundsProfile.EXPANDED_CALL_PILL ||
+                activeProfile == WindowBoundsProfile.EXPANDED_CHARGE_CARD ||
+                activeProfile == WindowBoundsProfile.EXPANDED_CARD
+            updateDimensionsAndFlags(
+                composeView = rootView,
+                widthPx = targetW,
+                heightPx = targetH,
+                watchOutsideTouch = isExpandedProfile,
+                focusable = if (isExpandedProfile) currentFocusable else false,
+                untouchable = currentUntouchable,
+                centerOnScreen = isExpandedProfile
+            )
         }
     }
 
@@ -694,118 +673,22 @@ class IslandWindowController(
                 windowManager.updateViewLayout(composeView, layoutParams)
             }
 
-            WindowBoundsProfile.IDLE_PILL -> {
+            else -> {
                 composeView.visibility = View.VISIBLE
                 lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
-                val geom = cutoutGeometry
+                val screenWidthPx = context.resources.displayMetrics.widthPixels
+                val (targetW, targetH) = computeWindowSizePx(profile, cutoutGeometry, density, screenWidthPx)
+                val isExpandedProfile = profile == WindowBoundsProfile.EXPANDED_CALL_PILL ||
+                    profile == WindowBoundsProfile.EXPANDED_CHARGE_CARD ||
+                    profile == WindowBoundsProfile.EXPANDED_CARD
                 updateDimensionsAndFlags(
                     composeView = composeView,
-                    widthPx = (geom.idleWidthDp * density).roundToInt(),
-                    heightPx = geom.heightPx,
-                    watchOutsideTouch = false,
-                    focusable = false,
+                    widthPx = targetW,
+                    heightPx = targetH,
+                    watchOutsideTouch = isExpandedProfile,
+                    focusable = if (isExpandedProfile) effectiveFocusable else false,
                     untouchable = effectiveUntouchable,
-                    centerOnScreen = false
-                )
-            }
-
-            WindowBoundsProfile.COMPACT_PILL -> {
-                composeView.visibility = View.VISIBLE
-                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
-                val geom = cutoutGeometry
-                updateDimensionsAndFlags(
-                    composeView = composeView,
-                    widthPx = (geom.compactWidthDp * density).roundToInt(),
-                    heightPx = geom.heightPx,
-                    watchOutsideTouch = false,
-                    focusable = false,
-                    untouchable = effectiveUntouchable,
-                    centerOnScreen = false
-                )
-            }
-
-            WindowBoundsProfile.COMPACT_WIDE_PILL -> {
-                composeView.visibility = View.VISIBLE
-                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
-                val geom = cutoutGeometry
-                updateDimensionsAndFlags(
-                    composeView = composeView,
-                    widthPx = (geom.wideCompactWidthDp * density).roundToInt(),
-                    heightPx = geom.heightPx,
-                    watchOutsideTouch = false,
-                    focusable = false,
-                    untouchable = effectiveUntouchable,
-                    centerOnScreen = false
-                )
-            }
-
-            WindowBoundsProfile.SPLIT_METABALL -> {
-                composeView.visibility = View.VISIBLE
-                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
-                val geom = cutoutGeometry
-                updateDimensionsAndFlags(
-                    composeView = composeView,
-                    widthPx = (geom.splitWidthDp * density).roundToInt(),
-                    heightPx = geom.heightPx,
-                    watchOutsideTouch = false,
-                    focusable = false,
-                    untouchable = effectiveUntouchable,
-                    centerOnScreen = false
-                )
-            }
-
-            WindowBoundsProfile.EXPANDED_CALL_PILL -> {
-                composeView.visibility = View.VISIBLE
-                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
-                val geom = cutoutGeometry
-                val callExpandedWidthPx = ((geom.expandedCallWidthDp +
-                    EXPANDED_CALL_WINDOW_WIDTH_BUFFER_DP) * density).roundToInt()
-                val callExpandedHeightPx = ((ObsidianMetrics.computeExpandedCallTotalHeightDp(
-                    geom.compactHeightDp
-                ) + EXPANDED_CALL_WINDOW_BUFFER_DP) * density).roundToInt()
-                updateDimensionsAndFlags(
-                    composeView = composeView,
-                    widthPx = callExpandedWidthPx,
-                    heightPx = callExpandedHeightPx,
-                    watchOutsideTouch = true,
-                    focusable = effectiveFocusable,
-                    untouchable = effectiveUntouchable,
-                    centerOnScreen = true
-                )
-            }
-
-            WindowBoundsProfile.EXPANDED_CHARGE_CARD -> {
-                composeView.visibility = View.VISIBLE
-                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
-                val geom = cutoutGeometry
-                val chargeExpandedHeightPx = ((ObsidianMetrics.computeExpandedChargeTotalHeightDp(
-                    geom.compactHeightDp
-                ) + EXPANDED_CHARGE_WINDOW_BUFFER_DP) * density).roundToInt()
-                updateDimensionsAndFlags(
-                    composeView = composeView,
-                    widthPx = (geom.expandedWidthDp * density).roundToInt(),
-                    heightPx = chargeExpandedHeightPx,
-                    watchOutsideTouch = true,
-                    focusable = effectiveFocusable,
-                    untouchable = effectiveUntouchable,
-                    centerOnScreen = true
-                )
-            }
-
-            WindowBoundsProfile.EXPANDED_CARD -> {
-                composeView.visibility = View.VISIBLE
-                lifecycleOwner.moveToState(Lifecycle.State.RESUMED)
-                val geom = cutoutGeometry
-                val dynamicExpandedHeightPx =
-                    ((EXPANDED_BASE_WINDOW_HEIGHT_DP + geom.statusBarClearanceDp) * density).roundToInt()
-                updateDimensionsAndFlags(
-                    composeView = composeView,
-                    widthPx = (geom.expandedWidthDp * density).roundToInt(),
-                    heightPx = dynamicExpandedHeightPx,
-                    watchOutsideTouch = true,
-                    focusable = effectiveFocusable,
-                    untouchable = effectiveUntouchable,
-                    centerOnScreen = true
+                    centerOnScreen = isExpandedProfile
                 )
             }
         }
